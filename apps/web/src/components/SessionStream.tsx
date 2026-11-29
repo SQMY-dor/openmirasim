@@ -8,7 +8,9 @@ import {
   Circle,
   Clock,
   Compass,
+  GitFork,
   ListChecks,
+  RotateCcw,
   ShieldAlert,
   Target,
   Wrench,
@@ -25,10 +27,13 @@ import type {
 import { MarkdownContent } from "./MarkdownContent";
 
 interface SessionStreamProps {
+  idPrefix?: string;
   harnessId: string;
   items: TimelineItem[];
   canResolveApproval?: boolean;
   highlightedApprovalId?: string | null;
+  highlightedTurnId?: string | null;
+  onBranch?: (turnId: string, mode: "fork" | "rerun") => void;
   onResolveApproval: (
     approvalId: ApprovalId,
     decision: ApprovalDecision
@@ -289,12 +294,16 @@ const AssistantTurn = memo(function AssistantTurn({
   item,
   canResolveApproval,
   highlightedApprovalId,
+  highlighted,
+  onBranch,
   onResolveApproval,
 }: {
   harnessId: string;
   item: Extract<TimelineItem, { kind: "assistant" }>;
   canResolveApproval: boolean;
   highlightedApprovalId: string | null;
+  highlighted: boolean;
+  onBranch?: SessionStreamProps["onBranch"];
   onResolveApproval: (
     approvalId: ApprovalId,
     decision: ApprovalDecision
@@ -302,8 +311,9 @@ const AssistantTurn = memo(function AssistantTurn({
 }) {
   return (
     <article
-      className="turn-assistant"
+      className={highlighted ? "turn-assistant branch-highlight" : "turn-assistant"}
       data-turn-kind="assistant"
+      data-session-turn-id={item.turn_id}
       data-completed={item.completed ? "true" : "false"}
     >
       <div className="turn-assistant-meta">
@@ -346,19 +356,33 @@ const AssistantTurn = memo(function AssistantTurn({
       {(item.text || !item.completed) && (
         <MarkdownContent text={item.text} streaming={!item.completed} />
       )}
+      {item.completed && onBranch && (
+        <div className="branch-turn-actions">
+          <button type="button" onClick={() => onBranch(item.turn_id, "fork")}>
+            <GitFork size={13} /> 从这里分叉
+          </button>
+          <button type="button" onClick={() => onBranch(item.turn_id, "rerun")}>
+            <RotateCcw size={13} /> 重跑本轮
+          </button>
+        </div>
+      )}
     </article>
   );
 });
 
 export function SessionStream({
+  idPrefix = "",
   harnessId,
   items,
   canResolveApproval = true,
   highlightedApprovalId = null,
+  highlightedTurnId = null,
+  onBranch,
   onResolveApproval,
 }: SessionStreamProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const lastFocused = useRef<Element | null>(null);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -369,9 +393,20 @@ export function SessionStream({
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !pinnedToBottomRef.current) return;
+    if (!el) return;
+    if (highlightedTurnId) {
+      const target = el.querySelector(`[data-session-turn-id="${CSS.escape(highlightedTurnId)}"]`);
+      if (target && target !== lastFocused.current) {
+        target.scrollIntoView({ block: "center" });
+        lastFocused.current = target;
+        pinnedToBottomRef.current = false;
+      }
+    } else {
+      lastFocused.current = null;
+    }
+    if (!pinnedToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [items]);
+  }, [items, highlightedTurnId]);
 
   if (items.length === 0) {
     return (
@@ -390,7 +425,7 @@ export function SessionStream({
       className="stream-scroll"
       ref={scrollRef}
       onScroll={handleScroll}
-      id="session-stream"
+      id={idPrefix + "session-stream"}
     >
       <div className="stream-inner">
         {items.map((item) => {
@@ -481,6 +516,8 @@ export function SessionStream({
               item={item}
               canResolveApproval={canResolveApproval}
               highlightedApprovalId={highlightedApprovalId}
+              highlighted={highlightedTurnId === item.turn_id}
+              onBranch={onBranch}
               onResolveApproval={onResolveApproval}
             />
           );

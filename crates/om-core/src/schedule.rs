@@ -16,9 +16,9 @@
 //! fire leaves one [`ScheduleRun`] row.
 
 use crate::content::Prompt;
-use crate::ids::{MemberId, QueuedPromptId, ScheduleId, ScheduleRunId, SessionId, SpaceId};
-use crate::queue::{SubmitMode, SubmitOutcome};
-use crate::session::SessionConfig;
+use crate::ids::{MemberId, QueuedPromptId, ScheduleId, ScheduleRunId, SessionId, SpaceId, TurnId};
+use crate::queue::{QueueRemoval, SubmitMode, SubmitOutcome};
+use crate::session::{SessionConfig, StopReason};
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -387,6 +387,38 @@ impl RunOutcome {
     }
 }
 
+/// The current state of exactly the prompt delivered by this run. Computed from the
+/// durable queue and turn events; later turns in the same session have their own result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ScheduleExecution {
+    Queued,
+    Running {
+        turn_id: TurnId,
+    },
+    WaitingApproval {
+        turn_id: TurnId,
+    },
+    Finished {
+        turn_id: TurnId,
+        stop_reason: StopReason,
+        #[ts(type = "number")]
+        finished_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
+    },
+    /// A queued prompt was withdrawn, dropped or refused before a turn began.
+    QueueEnded {
+        reason: QueueRemoval,
+        #[ts(type = "number")]
+        finished_at: i64,
+    },
+    /// The retained events cannot identify an active turn or its final result.
+    Unknown,
+}
+
 /// One fire of a schedule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -404,6 +436,9 @@ pub struct ScheduleRun {
     /// `true` when a member fired it by hand rather than the timetable.
     #[serde(default)]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub execution: Option<ScheduleExecution>,
 }
 
 #[cfg(test)]

@@ -18,19 +18,28 @@
 //! [`ProxyEnvSandbox`] turns networking on for proxied sessions. The agent still holds
 //! no key; restricting other egress (nftables / slirp4netns) is a separate step.
 
+mod credit_meter;
+pub use credit_meter::CreditRates;
+pub(crate) use credit_meter::CreditTurn;
+mod plan_pool;
+pub use plan_pool::load_plan_pools;
 #[cfg(test)]
 mod tests;
 
+use crate::db::{Db, credits::CreditSettlement};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use credit_meter::CreditMeter;
+use futures::StreamExt;
 use om_core::ids::SessionId;
 use om_core::proxy::{ProviderInfo, ProviderKind};
 use om_core::sandbox::{CommandSpec, Sandbox, SandboxMode, SandboxSpec};
 use om_core::{CoreError, CoreResult};
+use plan_pool::{KeyPool, PoolConfig, UpstreamFailure, UpstreamKey, UpstreamReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -44,7 +53,7 @@ use tokio::task::JoinHandle;
 /// Prefix of session tokens handed to agents.
 pub const SESSION_TOKEN_PREFIX: &str = "ost_";
 
-/// One upstream provider and its real key. `Debug` never prints the key.
+/// One upstream provider and its server-side credentials.
 #[derive(Clone)]
 pub struct ProviderConfig {
     /// Path segment (`[a-z0-9_-]+`), e.g. `anthropic`, `deepseek`.
@@ -54,10 +63,16 @@ pub struct ProviderConfig {
     /// (`https://api.anthropic.com`, `https://api.openai.com/v1`,
     /// `https://api.deepseek.com`).
     pub upstream: String,
-    api_key: String,
+    credentials: ProviderCredentials,
     /// Overrides the kind's default environment variable names.
     pub base_url_env: Option<String>,
     pub api_key_env: Option<String>,
+}
+
+#[derive(Clone)]
+enum ProviderCredentials {
+    Single(String),
+    Pool(PoolConfig),
 }
 
 impl ProviderConfig {
@@ -71,7 +86,7 @@ impl ProviderConfig {
             id: id.into(),
             kind,
             upstream: upstream.into(),
-            api_key: api_key.into(),
+            credentials: ProviderCredentials::Single(api_key.into()),
             base_url_env: None,
             api_key_env: None,
         }
@@ -99,7 +114,7 @@ impl fmt::Debug for ProviderConfig {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("upstream", &self.upstream)
-            .field("api_key", &"<redacted>")
+            .field("credentials", &"<redacted>")
             .finish()
     }
 }
@@ -167,6 +182,7 @@ impl fmt::Debug for SessionGrant {
 struct Grant {
     session_id: SessionId,
     expires_at: Instant,
+    credit_turn: Option<CreditTurn>,
     requests: AtomicU64,
     upstream_errors: AtomicU64,
     in_flight: AtomicU64,
@@ -200,11 +216,16 @@ impl GrantStore {
     }
 }
 
-/// A validated provider: its config plus the parsed base URL and the auth header value.
+/// A validated provider and the credentials for its one parsed base URL.
 struct Provider {
     config: ProviderConfig,
     base: reqwest::Url,
-    key_header: HeaderValue,
+    keys: UpstreamKeys,
+}
+
+enum UpstreamKeys {
+    Single(UpstreamKey),
+    Pool(KeyPool),
 }
 
 struct Inner {
@@ -215,7 +236,10 @@ struct Inner {
     in_flight: Arc<tokio::sync::Semaphore>,
     /// Bounds concurrent buffered request bodies in RAM (16 * 8 MiB <= 128 MiB worst-case).
     body_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounds simultaneous usage collectors for metered responses.
+    credit_slots: Arc<tokio::sync::Semaphore>,
     client: reqwest::Client,
+    credit_meter: Option<CreditMeter>,
 }
 
 /// Handle to the running proxy. Cheap to clone.
@@ -247,6 +271,14 @@ fn new_token() -> CoreResult<String> {
         }))
 }
 
+fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 fn validate(config: &ProxyConfig) -> CoreResult<HashMap<String, Provider>> {
     if config.max_concurrent == 0 || config.max_concurrent_per_session == 0 {
         return Err(CoreError::InvalidInput(
@@ -256,12 +288,7 @@ fn validate(config: &ProxyConfig) -> CoreResult<HashMap<String, Provider>> {
     let mut providers = HashMap::new();
     let mut env_names = std::collections::HashSet::new();
     for p in &config.providers {
-        let id_ok = !p.id.is_empty()
-            && p.id.len() <= 32
-            && p.id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-        if !id_ok {
+        if !valid_provider_id(&p.id) {
             return Err(CoreError::InvalidInput(format!(
                 "provider id `{}` must be 1-32 chars of [a-z0-9_-]",
                 p.id
@@ -281,23 +308,14 @@ fn validate(config: &ProxyConfig) -> CoreResult<HashMap<String, Provider>> {
                 p.id
             )));
         }
-        if p.api_key.trim().is_empty() {
-            return Err(CoreError::InvalidInput(format!(
-                "provider `{}` has an empty API key",
-                p.id
-            )));
-        }
-        let mut key_header = HeaderValue::from_str(&match p.kind {
-            ProviderKind::Anthropic => p.api_key.clone(),
-            ProviderKind::OpenAi => format!("Bearer {}", p.api_key),
-        })
-        .map_err(|_| {
-            CoreError::InvalidInput(format!(
-                "provider `{}` API key is not a valid header value",
-                p.id
-            ))
-        })?;
-        key_header.set_sensitive(true);
+        let keys = match &p.credentials {
+            ProviderCredentials::Single(value) => {
+                UpstreamKeys::Single(UpstreamKey::new(p.kind.into(), value).ok_or_else(|| {
+                    CoreError::InvalidInput(format!("provider `{}` has an invalid API key", p.id))
+                })?)
+            }
+            ProviderCredentials::Pool(cfg) => UpstreamKeys::Pool(cfg.resolve(&p.id)?),
+        };
         let mut base = url;
         let trimmed = base.path().trim_end_matches('/').to_owned();
         base.set_path(&trimmed);
@@ -312,7 +330,7 @@ fn validate(config: &ProxyConfig) -> CoreResult<HashMap<String, Provider>> {
         let provider = Provider {
             config: p.clone(),
             base,
-            key_header,
+            keys,
         };
         if providers.insert(p.id.clone(), provider).is_some() {
             return Err(CoreError::InvalidInput(format!(
@@ -331,12 +349,33 @@ impl KeyProxy {
         config: ProxyConfig,
         bind: SocketAddr,
     ) -> CoreResult<(Self, JoinHandle<()>)> {
+        Self::start_inner(config, bind, None).await
+    }
+
+    /// Meters the providers listed in `rates` against their session's space credit pool.
+    pub async fn start_with_credit_pool(
+        config: ProxyConfig,
+        bind: SocketAddr,
+        db: Db,
+        rates: CreditRates,
+    ) -> CoreResult<(Self, JoinHandle<()>)> {
+        Self::start_inner(config, bind, Some(CreditMeter { rates, db })).await
+    }
+
+    async fn start_inner(
+        config: ProxyConfig,
+        bind: SocketAddr,
+        credit_meter: Option<CreditMeter>,
+    ) -> CoreResult<(Self, JoinHandle<()>)> {
         if !bind.ip().is_loopback() {
             return Err(CoreError::InvalidInput(
                 "the key proxy only listens on a loopback address".into(),
             ));
         }
         let providers = validate(&config)?;
+        if let Some(meter) = &credit_meter {
+            meter.rates.validate(|id| providers.contains_key(id))?;
+        }
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
@@ -353,15 +392,20 @@ impl KeyProxy {
         let body_slots = Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent.clamp(1, 16),
         ));
+        let credit_slots = Arc::new(tokio::sync::Semaphore::new(
+            config.max_concurrent.clamp(1, 16),
+        ));
         let proxy = Self {
             inner: Arc::new(Inner {
                 in_flight,
                 body_slots,
+                credit_slots,
                 addr,
                 config,
                 providers,
                 store: Mutex::default(),
                 client,
+                credit_meter,
             }),
         };
         let app = Router::new()
@@ -380,6 +424,43 @@ impl KeyProxy {
 
     pub fn addr(&self) -> SocketAddr {
         self.inner.addr
+    }
+
+    pub(crate) fn has_credit_pool(&self) -> bool {
+        self.inner.credit_meter.is_some()
+    }
+
+    pub(crate) fn plan_status(
+        &self,
+        wall_ms: i64,
+    ) -> Vec<om_core::usage_dashboard::ProviderPlanStatus> {
+        let now = Instant::now();
+        let mut providers: Vec<_> = self
+            .inner
+            .providers
+            .values()
+            .map(|provider| {
+                let id = &provider.config.id;
+                om_core::usage_dashboard::ProviderPlanStatus {
+                    provider: id.clone(),
+                    metered: self
+                        .inner
+                        .credit_meter
+                        .as_ref()
+                        .is_some_and(|meter| meter.includes(id)),
+                    slots: match &provider.keys {
+                        UpstreamKeys::Single(_) => Vec::new(),
+                        UpstreamKeys::Pool(pool) => pool.slots(now, wall_ms),
+                    },
+                }
+            })
+            .collect();
+        providers.sort_by(|left, right| left.provider.cmp(&right.provider));
+        providers
+    }
+
+    pub(crate) fn credit_turn(&self, grant: &SessionGrant) -> Option<CreditTurn> {
+        self.lookup(&grant.token)?.credit_turn.clone()
     }
 
     /// Configured providers, sorted by id, without keys.
@@ -405,6 +486,7 @@ impl KeyProxy {
         let grant = Arc::new(Grant {
             session_id: session_id.clone(),
             expires_at: Instant::now() + self.inner.config.token_ttl,
+            credit_turn: self.has_credit_pool().then(CreditTurn::default),
             requests: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -700,6 +782,35 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         return error(StatusCode::BAD_REQUEST, "path not allowed");
     };
 
+    let pooled = matches!(&provider.keys, UpstreamKeys::Pool(_));
+    let meter = proxy
+        .inner
+        .credit_meter
+        .as_ref()
+        .filter(|meter| meter.includes(&provider_id));
+    let api = if pooled || meter.is_some() {
+        match credit_meter::route(provider.config.kind, &method, raw_rest) {
+            Ok(api) => api,
+            Err(status) if pooled => {
+                return error(status, "endpoint is not enabled for upstream plan pools");
+            }
+            Err(status) => return error(status, "endpoint is not enabled for shared model credit"),
+        }
+    } else {
+        None
+    };
+    let metered = if let (Some(meter), Some(api)) = (meter, api) {
+        let Some(payer) = grant.credit_turn.as_ref().and_then(CreditTurn::payer) else {
+            return error(
+                StatusCode::FORBIDDEN,
+                "shared model credit requires an active member turn",
+            );
+        };
+        Some((meter, payer, api))
+    } else {
+        None
+    };
+
     // Concurrency: check per-session cap BEFORE acquiring a global slot so a noisy session
     // cannot steal global capacity while being rate-limited with 429.
     let per_session = grant.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -718,6 +829,17 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         grant: grant.clone(),
         _permit: permit,
     };
+    let credit_slot = if metered.is_some() {
+        let Ok(slot) = proxy.inner.credit_slots.clone().try_acquire_owned() else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared model credit proxy is busy",
+            );
+        };
+        Some(slot)
+    } else {
+        None
+    };
 
     let hop = connection_named(req.headers());
     let mut headers = HeaderMap::new();
@@ -726,10 +848,16 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             headers.append(name.clone(), value.clone());
         }
     }
-    match provider.config.kind {
-        ProviderKind::Anthropic => headers.insert("x-api-key", provider.key_header.clone()),
-        ProviderKind::OpenAi => headers.insert(header::AUTHORIZATION, provider.key_header.clone()),
-    };
+    if pooled {
+        // Each upstream key selects its own plan. Per-request account overrides can
+        // otherwise send a fallback key to the primary plan's project.
+        headers.remove("openai-organization");
+        headers.remove("openai-project");
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
 
     let Ok(_body_permit) = proxy.inner.body_slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "proxy body buffer busy");
@@ -746,18 +874,91 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
     };
 
-    let upstream = proxy
-        .inner
-        .client
-        .request(method, url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await;
+    if pooled
+        && method == Method::POST
+        && let Err(message) = plan_pool::validate_model_request(
+            api.unwrap_or(credit_meter::WireApi::Anthropic),
+            &body,
+        )
+    {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
+
+    let (body, mut charge) = if let Some((meter, payer, api)) = metered {
+        let (body, charge) = match meter
+            .admit(&grant.session_id, payer, &provider_id, api, body)
+            .await
+        {
+            Ok(result) => result,
+            Err(CoreError::InvalidInput(message)) => {
+                return error(StatusCode::BAD_REQUEST, &message);
+            }
+            Err(CoreError::LimitExceeded(message)) => {
+                return error(StatusCode::PAYMENT_REQUIRED, &message);
+            }
+            Err(CoreError::NotFound(message) | CoreError::Forbidden(message)) => {
+                return error(StatusCode::FORBIDDEN, &message);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, session = %grant.session_id, "cannot reserve model credit");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "shared model credit is unavailable",
+                );
+            }
+        };
+        headers.remove(header::CONTENT_ENCODING);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        (body, Some((charge, api)))
+    } else {
+        (body, None)
+    };
+
+    let send = |key: &UpstreamKey| {
+        let mut headers = headers.clone();
+        headers.insert(key.name.clone(), key.value.clone());
+        proxy
+            .inner
+            .client
+            .request(method.clone(), url.clone())
+            .headers(headers)
+            .body(body.clone())
+            .send()
+    };
+    let upstream = match &provider.keys {
+        UpstreamKeys::Single(key) => send(key)
+            .await
+            .map(UpstreamReply::from)
+            .map_err(UpstreamFailure::Transport),
+        UpstreamKeys::Pool(pool) => pool.send(&provider_id, send).await,
+    };
     drop(_body_permit);
     let resp = match upstream {
         Ok(r) => r,
-        Err(e) => {
+        Err(UpstreamFailure::AllPlansExhausted { retry_after }) => {
+            if let Some((charge, _)) = &mut charge {
+                charge.finish(CreditSettlement::Rejected).await;
+            }
+            return (
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "all upstream plans are out of quota",
+                ),
+            )
+                .into_response();
+        }
+        Err(UpstreamFailure::Transport(e)) => {
+            if let Some((charge, _)) = &mut charge {
+                charge.finish(CreditSettlement::Unverified).await;
+            }
             grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 session = %grant.session_id,
@@ -769,15 +970,28 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         }
     };
 
-    let mut out = Response::builder().status(resp.status());
-    let hop = connection_named(resp.headers());
-    for (name, value) in resp.headers() {
+    let mut out = Response::builder().status(resp.status);
+    let hop = connection_named(&resp.headers);
+    for (name, value) in &resp.headers {
         if !drop_response_header(name) && !hop.iter().any(|h| h == name.as_str()) {
             out = out.header(name, value);
         }
     }
-    let stream = futures::StreamExt::map(resp.bytes_stream(), move |chunk| {
-        let _held = &guard;
+    let stream = match charge {
+        Some((charge, api)) if resp.status.is_success() => charge.stream(resp, api).boxed(),
+        Some((mut charge, _)) => {
+            let settlement = if credit_meter::rejected(resp.status) {
+                CreditSettlement::Rejected
+            } else {
+                CreditSettlement::Unverified
+            };
+            charge.finish(settlement).await;
+            resp.body
+        }
+        None => resp.body,
+    };
+    let stream = stream.map(move |chunk| {
+        let _held = (&guard, &credit_slot);
         chunk
     });
     out.body(Body::from_stream(stream))

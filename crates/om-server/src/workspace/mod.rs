@@ -893,6 +893,16 @@ impl WorkspaceManager {
     /// anywhere on the path and anything but a regular file, opening each component
     /// without following links so a concurrent swap cannot escape the checkout.
     pub async fn read_file(&self, session_id: &SessionId, rel: &str) -> CoreResult<Vec<u8>> {
+        self.read_file_limited(session_id, rel, self.config.max_file_bytes)
+            .await
+    }
+
+    pub(crate) async fn read_file_limited(
+        &self,
+        session_id: &SessionId,
+        rel: &str,
+        max_bytes: u64,
+    ) -> CoreResult<Vec<u8>> {
         let wt = self.worktree(session_id).await?;
         let rel_path = Path::new(rel);
         if rel.is_empty()
@@ -907,7 +917,7 @@ impl WorkspaceManager {
         }
         let root = PathBuf::from(&wt.info.path);
         let rel_path = rel_path.to_path_buf();
-        let max = self.config.max_file_bytes;
+        let max = self.config.max_file_bytes.min(max_bytes);
         let rel = rel.to_owned();
         tokio::task::spawn_blocking(move || nofollow::read(&root, &rel_path, max, &rel))
             .await

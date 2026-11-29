@@ -1,14 +1,10 @@
 import {
   CalendarClock,
-  Pause,
-  Play,
   RefreshCw,
   Send,
   Square,
   Target,
-  Trash2,
   X,
-  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
@@ -18,13 +14,15 @@ import {
   type Goal,
   type Principal,
   type Role,
-  type Schedule,
-  type ScheduleRun,
+  type HarnessDescriptor,
+  type WorkspaceSummary,
   type SessionId,
   type SessionSummary,
   type SubmitMode,
 } from "../protocol/types";
 import { sessionDisplayTitle } from "./Sidebar";
+import { SchedulePanel } from "./SchedulePanel";
+export { TeamAutomations } from "./SchedulePanel";
 
 interface AutomationConsoleProps {
   open: boolean;
@@ -34,6 +32,9 @@ interface AutomationConsoleProps {
   activeSessionId: SessionId | null;
   onClose: () => void;
   onRefreshSessions?: () => Promise<void>;
+  onSession?: (id: string) => void | Promise<void>;
+  harnesses?: HarnessDescriptor[];
+  workspaces?: WorkspaceSummary[];
 }
 
 type AutoTab = "schedules" | "goals" | "dispatches";
@@ -46,51 +47,6 @@ function formatTs(ts: number): string {
   }
 }
 
-const WEEKDAY_LABELS: Record<string, string> = {
-  mon: "周一",
-  tue: "周二",
-  wed: "周三",
-  thu: "周四",
-  fri: "周五",
-  sat: "周六",
-  sun: "周日",
-};
-
-function describeSpec(s: Schedule): string {
-  switch (s.spec.kind) {
-    case "every":
-      return `每 ${s.spec.interval_secs} 秒`;
-    case "once":
-      return `单次 @ ${formatTs(s.spec.at)}`;
-    case "daily": {
-      const hh = String(Math.floor(s.spec.minute_of_day / 60)).padStart(2, "0");
-      const mm = String(s.spec.minute_of_day % 60).padStart(2, "0");
-      const offsetMins = s.spec.utc_offset_minutes ?? 0;
-      const sign = offsetMins >= 0 ? "+" : "-";
-      const absMins = Math.abs(offsetMins);
-      const tzH = String(Math.floor(absMins / 60)).padStart(2, "0");
-      const tzM = String(absMins % 60).padStart(2, "0");
-      const days =
-        s.spec.weekdays && s.spec.weekdays.length > 0 && s.spec.weekdays.length < 7
-          ? ` (${s.spec.weekdays.map((d) => WEEKDAY_LABELS[d] ?? d).join("/")})`
-          : "";
-      return `每日 ${hh}:${mm} UTC${sign}${tzH}:${tzM}${days}`;
-    }
-  }
-}
-
-function describeRunOutcome(run: ScheduleRun): string {
-  switch (run.outcome.outcome) {
-    case "delivered":
-    case "session_started":
-      return `已投递 -> ${run.outcome.session_id.slice(0, 12)} (${run.outcome.submit.outcome})`;
-    case "skipped":
-      return `已跳过 (${run.outcome.reason})`;
-    case "failed":
-      return `失败: ${run.outcome.error}`;
-  }
-}
-
 export function AutomationConsole({
   open,
   client,
@@ -99,22 +55,17 @@ export function AutomationConsole({
   activeSessionId,
   onClose,
   onRefreshSessions,
+  onSession,
+  harnesses = [],
+  workspaces = [],
 }: AutomationConsoleProps) {
   const [tab, setTab] = useState<AutoTab>("schedules");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Schedules
-  const [schedules, setSchedules] = useState<Schedule[]>([]);
-  const [selectedScheduleId, setSelectedScheduleId] = useState<string | null>(
-    null
-  );
-  const [runs, setRuns] = useState<ScheduleRun[]>([]);
-  const [schedName, setSchedName] = useState("");
-  const [schedIntervalSecs, setSchedIntervalSecs] = useState("3600");
-  const [schedTargetSession, setSchedTargetSession] = useState("");
-  const [schedPrompt, setSchedPrompt] = useState("");
+  const [scheduleCount, setScheduleCount] = useState(0);
+  const [scheduleRevision, setScheduleRevision] = useState(0);
 
   // Goals
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -127,19 +78,10 @@ export function AutomationConsole({
   const [dispatchMode, setDispatchMode] = useState<SubmitMode>("queue");
   const [dispatchPrompt, setDispatchPrompt] = useState("");
 
-  const [submitting, setSubmitting] = useState(false);
 
   const role: Role = principal?.role ?? "viewer";
   const canPrompt = roleCan(role, "prompt_session");
-  const canManageAllSchedules = roleCan(role, "manage_workspaces");
   const otherSessions = sessions.filter((s) => s.id !== activeSessionId);
-
-  useEffect(() => {
-    const valid = sessions.some((s) => s.id === schedTargetSession);
-    if (!valid) {
-      setSchedTargetSession(activeSessionId ?? sessions[0]?.id ?? "");
-    }
-  }, [activeSessionId, sessions, schedTargetSession]);
 
   useEffect(() => {
     const valid = otherSessions.some((s) => s.id === dispatchTargetSession);
@@ -157,33 +99,10 @@ export function AutomationConsole({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  const loadRuns = useCallback(
-    async (scheduleId: string) => {
-      try {
-        const list = await client.listScheduleRuns(scheduleId, 20);
-        setRuns(list);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "加载运行记录失败");
-      }
-    },
-    [client]
-  );
-
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const schedList = await client.listSchedules();
-      setSchedules(schedList);
-      if (selectedScheduleId) {
-        const found = schedList.some((s) => s.id === selectedScheduleId);
-        if (found) {
-          await loadRuns(selectedScheduleId);
-        } else {
-          setSelectedScheduleId(null);
-          setRuns([]);
-        }
-      }
       if (activeSessionId) {
         const [goalList, dispList] = await Promise.all([
           client.listGoals(activeSessionId),
@@ -200,7 +119,7 @@ export function AutomationConsole({
     } finally {
       setLoading(false);
     }
-  }, [client, activeSessionId, selectedScheduleId, loadRuns]);
+  }, [client, activeSessionId]);
 
   useEffect(() => {
     if (open) {
@@ -215,86 +134,6 @@ export function AutomationConsole({
   }, [open, loadAll]);
 
   if (!open) return null;
-
-  const handleCreateSchedule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (submitting || !schedName.trim() || !schedTargetSession || !schedPrompt.trim()) {
-      return;
-    }
-    setError(null);
-    setNotice(null);
-    const parsedInterval = Number.parseInt(schedIntervalSecs.trim(), 10);
-    if (!Number.isFinite(parsedInterval) || parsedInterval < 60 || parsedInterval > 31_536_000) {
-      setError("触发间隔必须是 60 到 31536000 之间的整数秒");
-      return;
-    }
-    setSubmitting(true);
-    try {
-      const created = await client.createSchedule({
-        name: schedName.trim(),
-        spec: {
-          kind: "every",
-          interval_secs: parsedInterval,
-          start_at: Date.now() + parsedInterval * 1000,
-        },
-        target: {
-          kind: "session",
-          session_id: schedTargetSession,
-          prompt: { content: [{ type: "text", text: schedPrompt.trim() }] },
-          mode: "queue",
-        },
-        enabled: true,
-        missed: "run_once",
-        overlap: "allow",
-      });
-      setSchedName("");
-      setSchedPrompt("");
-      setSelectedScheduleId(created.id);
-      setNotice(`已创建定时任务「${created.name}」`);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "创建定时任务失败");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleToggleSchedule = async (s: Schedule) => {
-    setError(null);
-    try {
-      await client.setScheduleEnabled(s.id, !s.enabled);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "更新定时任务状态失败");
-    }
-  };
-
-  const handleTriggerSchedule = async (s: Schedule) => {
-    setError(null);
-    setNotice(null);
-    try {
-      const run = await client.triggerSchedule(s.id);
-      setSelectedScheduleId(s.id);
-      setNotice(`已手动触发「${s.name}」：${describeRunOutcome(run)}`);
-      await loadRuns(s.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "手动触发失败");
-    }
-  };
-
-  const handleDeleteSchedule = async (s: Schedule) => {
-    setError(null);
-    try {
-      await client.deleteSchedule(s.id);
-      if (selectedScheduleId === s.id) {
-        setSelectedScheduleId(null);
-        setRuns([]);
-      }
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "删除定时任务失败");
-    }
-  };
 
   const handleSetGoal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -369,7 +208,7 @@ export function AutomationConsole({
       onClick={onClose}
     >
       <div
-        className="modal-card team-console-card"
+        className="modal-card team-console-card automation-console-card"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
@@ -383,7 +222,7 @@ export function AutomationConsole({
             <button
               type="button"
               className="icon-btn"
-              onClick={() => void loadAll()}
+              onClick={() => { setScheduleRevision(v => v + 1); void loadAll(); }}
               disabled={loading}
               aria-label="刷新编排状态"
             >
@@ -410,7 +249,7 @@ export function AutomationConsole({
             onClick={() => setTab("schedules")}
           >
             <CalendarClock size={13} />
-            <span>定时任务 ({schedules.length})</span>
+            <span>定时任务 ({scheduleCount})</span>
           </button>
           <button
             type="button"
@@ -448,176 +287,9 @@ export function AutomationConsole({
         )}
 
         <div className="team-console-body">
-          {tab === "schedules" && (
-            <div className="team-section">
-              {canPrompt && (
-                <form
-                  className="hub-form-stack"
-                  onSubmit={(e) => void handleCreateSchedule(e)}
-                >
-                  <div className="hub-form-row">
-                    <input
-                      id="sched-name-input"
-                      className="input"
-                      placeholder="定时任务名称（如 每日巡检）"
-                      value={schedName}
-                      onChange={(e) => setSchedName(e.target.value)}
-                      required
-                    />
-                    <input
-                      id="sched-interval-input"
-                      className="input input-mono"
-                      type="number"
-                      min={60}
-                      max={31536000}
-                      value={schedIntervalSecs}
-                      onChange={(e) => setSchedIntervalSecs(e.target.value)}
-                      placeholder="间隔秒数 (>=60)"
-                      style={{ maxWidth: 140 }}
-                    />
-                    <select
-                      id="sched-target-session"
-                      className="input"
-                      value={schedTargetSession}
-                      onChange={(e) => setSchedTargetSession(e.target.value)}
-                    >
-                      {sessions.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          目标会话: {sessionDisplayTitle(s)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="hub-form-row">
-                    <input
-                      id="sched-prompt-input"
-                      className="input"
-                      placeholder="触发时向目标会话发送的 Prompt 指令…"
-                      value={schedPrompt}
-                      onChange={(e) => setSchedPrompt(e.target.value)}
-                      required
-                    />
-                    <button
-                      type="submit"
-                      id="confirm-create-schedule-btn"
-                      className="btn btn-primary btn-sm"
-                      disabled={submitting || sessions.length === 0}
-                    >
-                      <CalendarClock size={13} />
-                      <span>创建定时任务</span>
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              <div className="team-list" id="schedules-list">
-                {schedules.length === 0 ? (
-                  <div className="muted-empty">暂无定时任务</div>
-                ) : (
-                  schedules.map((s) => (
-                    <div
-                      key={s.id}
-                      className="team-row"
-                      data-schedule-id={s.id}
-                    >
-                      <div className="team-row-main">
-                        <div className="team-row-title">
-                          <span>{s.name}</span>
-                          <span className={`chip ${s.enabled ? "ok" : ""}`}>
-                            {s.enabled ? "运行中" : "已暂停"}
-                          </span>
-                          <span className="chip">{describeSpec(s)}</span>
-                        </div>
-                        <div className="team-row-sub">
-                          <span>
-                            {s.target.kind === "session"
-                              ? `会话 ${s.target.session_id.slice(0, 12)}`
-                              : `新建 ${s.target.config.harness_id} 会话`}
-                          </span>
-                          {s.next_run_at && (
-                            <span>下次触发: {formatTs(s.next_run_at)}</span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="team-row-actions">
-                        {(canManageAllSchedules ||
-                          (canPrompt &&
-                            (!s.created_by || s.created_by === principal?.member_id))) && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              data-trigger-schedule={s.id}
-                              onClick={() => void handleTriggerSchedule(s)}
-                              title="立即手动触发一次"
-                            >
-                              <Zap size={12} />
-                              <span>立即触发</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() => void handleToggleSchedule(s)}
-                              title={s.enabled ? "暂停" : "恢复"}
-                            >
-                              {s.enabled ? <Pause size={12} /> : <Play size={12} />}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() => void handleDeleteSchedule(s)}
-                              aria-label={`删除定时任务 ${s.name}`}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          data-view-runs={s.id}
-                          onClick={() => {
-                            setSelectedScheduleId(s.id);
-                            void loadRuns(s.id);
-                          }}
-                        >
-                          运行记录
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {selectedScheduleId && (
-                <div className="hub-subpanel" id="schedule-runs-list">
-                  <div className="hub-subpanel-title">
-                    最近运行记录（{runs.length} 条）
-                  </div>
-                  {runs.length === 0 ? (
-                    <div className="muted-empty">尚无运行记录</div>
-                  ) : (
-                    runs.map((r) => (
-                      <div key={r.id} className="hub-run-item">
-                        <span
-                          className={`chip ${
-                            r.outcome.outcome === "delivered" ||
-                            r.outcome.outcome === "session_started"
-                              ? "ok"
-                              : "warn"
-                          }`}
-                        >
-                          {r.manual ? "手动" : "定时"} · {r.outcome.outcome}
-                        </span>
-                        <span>{describeRunOutcome(r)}</span>
-                        <span className="muted-ts">{formatTs(r.fired_at)}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          {tab === "schedules" && <SchedulePanel key={principal?.token_id} compact client={client} principal={principal}
+            sessions={sessions} activeSessionId={activeSessionId} harnesses={harnesses} workspaces={workspaces}
+            revision={scheduleRevision} onCount={setScheduleCount} onSession={onSession}/>}
 
           {tab === "goals" && (
             <div className="team-section">

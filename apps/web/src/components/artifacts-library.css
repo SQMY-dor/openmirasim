@@ -1,0 +1,111 @@
+.artifact-library {
+  --artifact-rule: 1px solid var(--border-subtle);
+  width: min(100%, 1190px);
+  min-width: 0;
+  margin: 0 auto;
+  color: var(--text-primary);
+}
+.artifact-library :is(h2, h3, p) { margin: 0; }
+.artifact-library h2 { font-size: 16px; line-height: 1.4; }
+.artifact-library h3 { font-size: 13px; }
+.artifact-library :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.artifact-toolbar, .artifact-form-head, .artifact-form-foot, .artifact-preview-head,
+.artifact-version-bar, .artifact-pages, .artifact-detail-tools, .artifact-byline, .artifact-labels {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.artifact-toolbar { padding-bottom: 16px; }
+.artifact-search {
+  display: flex; flex: 1 1 150px; max-width: 425px; min-width: 0; align-items: center;
+  gap: 8px; padding: 7px 10px; background: var(--bg-input);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text-secondary);
+}
+.artifact-search input { width: 100%; min-width: 0; padding: 0; border: 0; outline: none; background: transparent; color: var(--text-primary); }
+.artifact-search:focus-within { border-color: var(--accent); }
+.artifact-search input:focus-visible { outline: 0; }
+.artifact-toolbar > .btn { margin-left: auto; }
+.artifact-icon, .artifact-action {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 0;
+  border: 0; border-radius: 4px; color: var(--accent-text); background: transparent;
+  font: inherit; font-size: 12px; cursor: pointer; text-decoration: none;
+}
+.artifact-icon { color: var(--text-secondary); width: 34px; height: 34px; border: var(--artifact-rule); }
+.artifact-action { padding: 3px 4px; overflow-wrap: anywhere; }
+.artifact-library :is(.artifact-icon, .artifact-action):hover { background: var(--accent-soft); }
+.artifact-library button:disabled { cursor: default; opacity: .5; }
+.artifact-columns {
+  display: grid; grid-template-columns: minmax(185px, .75fr) minmax(0, 1.65fr); align-items: start;
+  border: var(--artifact-rule); border-radius: var(--radius-md); overflow: hidden; background: var(--bg-surface);
+}
+.artifact-list { min-width: 0; padding-bottom: 8px; }
+.artifact-list h2, .artifact-detail-tools > span, .artifact-version-bar label {
+  display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px;
+}
+.artifact-list h2 { margin: 0; padding: 15px 14px; border-bottom: var(--artifact-rule); font-weight: 600; }
+.artifact-list-row {
+  display: flex; align-items: center; gap: 9px; width: 100%; min-width: 0; padding: 12px;
+  border: 0; border-bottom: var(--artifact-rule); border-left: 3px solid transparent; background: transparent; text-align: left;
+}
+.artifact-list-row:hover { background: var(--bg-surface-hover); }
+.artifact-list-row[aria-pressed=true] { border-left-color: var(--accent); background: var(--accent-soft); }
+.artifact-mark { display: inline-grid; place-items: center; flex: none; width: 32px; height: 36px; color: var(--accent-text); border: 1px solid var(--border-subtle); border-radius: 5px; background: var(--bg-canvas); }
+.artifact-row-text { min-width: 0; flex: 1; }
+.artifact-row-text > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-row-text strong { font-size: 13px; font-weight: 600; }
+.artifact-row-text small, .artifact-byline, .artifact-library small, .artifact-v { color: var(--text-secondary); font-size: 11px; }
+.artifact-v { align-self: flex-start; font-family: var(--font-mono); }
+.artifact-detail { min-width: 0; min-height: 300px; padding: clamp(14px, 2vw, 24px); border-left: var(--artifact-rule); }
+.artifact-detail-title { display: flex; align-items: flex-start; gap: 10px; }
+.artifact-detail-title > div { min-width: 0; }
+.artifact-detail-title h2 { font-size: clamp(16px, 1.6vw, 21px); overflow-wrap: anywhere; }
+.artifact-detail-title code, .artifact-form-lead code { color: var(--text-secondary); overflow-wrap: anywhere; font: 11px var(--font-mono); }
+.artifact-detail-tools { gap: 4px 12px; padding: 12px 0 14px; border-bottom: var(--artifact-rule); }
+.artifact-detail-tools > span { white-space: nowrap; }
+.artifact-version-bar { padding: 14px 0 8px; }
+.artifact-version-bar > .artifact-action:last-child { margin-left: auto; }
+.artifact-library :is(select, textarea), .artifact-form input {
+  min-width: 0; max-width: 100%; padding: 6px 9px; color: var(--text-primary); background: var(--bg-input);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+}
+.artifact-version-bar select { font: 12px var(--font-mono); }
+.artifact-library .artifact-notes { margin-top: 7px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-labels { gap: 5px; padding-top: 8px; }
+.artifact-labels span { padding: 1px 6px; background: var(--bg-surface-hover); border-radius: 3px; font-size: 11px; color: var(--text-secondary); }
+.artifact-preview { margin-top: 16px; border: var(--artifact-rule); border-radius: var(--radius-sm); overflow: hidden; }
+.artifact-preview-head { justify-content: space-between; padding: 8px 12px; border-bottom: var(--artifact-rule); }
+.artifact-code, .artifact-rich, .artifact-image { max-height: 420px; overflow: auto; background: var(--bg-code); }
+.artifact-code { margin: 0; padding: 14px; font: 12px/1.65 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.artifact-rich { padding: 15px; overflow-wrap: anywhere; }
+.artifact-image { display: grid; place-items: center; padding: 16px; }
+.artifact-image img { display: block; max-width: 100%; max-height: 370px; object-fit: contain; }
+.artifact-preview > small { display: block; padding: 7px 12px; border-top: var(--artifact-rule); }
+.artifact-state, .artifact-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; color: var(--text-secondary); }
+.artifact-empty { min-height: 245px; flex-direction: column; background: var(--bg-surface); border: var(--artifact-rule); border-radius: var(--radius-md); }
+.artifact-empty > svg { color: var(--accent-text); margin-bottom: 6px; }
+.artifact-empty h2 { color: var(--text-primary); }
+.artifact-empty p { max-width: 380px; font-size: 13px; }
+.artifact-pages { justify-content: space-between; padding: 8px; }
+.artifact-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin: 0 0 18px; padding: 16px; border: 1px solid var(--accent); border-radius: var(--radius-md); background: var(--bg-surface); }
+.artifact-form-head, .artifact-form-foot, .artifact-form-lead, .artifact-form .artifact-error { grid-column: 1 / -1; }
+.artifact-form-head, .artifact-form-foot { justify-content: space-between; }
+.artifact-form > label { display: flex; min-width: 0; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; }
+.artifact-form > label > span { color: var(--text-secondary); font-weight: 400; font-size: 11px; }
+.artifact-form textarea { resize: vertical; }
+.artifact-form-lead, .artifact-form-foot { color: var(--text-secondary); font-size: 12px; }
+.artifact-form > label > .artifact-action { align-self: flex-start; }
+.artifact-form-foot { padding-top: 10px; border-top: var(--artifact-rule); }
+.artifact-error, .artifact-library .artifact-notice { padding: 8px 10px; margin-bottom: 10px; font-size: 12px; border-radius: 4px; overflow-wrap: anywhere; }
+.artifact-error { color: var(--danger-text); background: var(--danger-soft); }
+.artifact-notice { color: var(--accent-text); background: var(--accent-soft); }
+@media (max-width: 970px) {
+  .artifact-columns { grid-template-columns: minmax(155px, .65fr) minmax(0, 1.6fr); }
+  .artifact-list-row { gap: 6px; padding: 10px 7px; }
+}
+@media (max-width: 710px) {
+  .artifact-columns { grid-template-columns: minmax(0, 1fr); }
+  .artifact-list { max-height: 210px; overflow: auto; border-bottom: var(--artifact-rule); }
+  .artifact-detail { border-left: 0; }
+  .artifact-form { grid-template-columns: minmax(0, 1fr); }
+  .artifact-toolbar { gap: 6px; }
+  .artifact-search { max-width: none; }
+  .artifact-toolbar > .btn { margin-left: 0; }
+}

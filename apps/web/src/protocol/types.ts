@@ -142,6 +142,10 @@ export interface ServerInfo {
 export interface HarnessDescriptor {
   id: string;
   capabilities: HarnessCapabilities;
+  supports_model_override?: boolean;
+  display_name?: string;
+  description?: string;
+  source?: "external_acp";
 }
 
 /** Alias to generated `ApprovalRule` for backward compatibility. */
@@ -307,7 +311,7 @@ export function describeHarness(desc: HarnessDescriptor): HarnessCatalogEntry {
   const meta = HARNESS_DISPLAY_META[desc.id];
   return {
     id: desc.id,
-    label: meta?.label ?? desc.id,
+    label: desc.display_name ?? meta?.label ?? desc.id,
     protocol: meta?.protocol ?? (desc.capabilities.remote_screen ? "gui_bridge" : "acp"),
     capabilities: desc.capabilities,
   };

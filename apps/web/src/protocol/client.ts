@@ -1,3 +1,4 @@
+import type { TeamClient } from "./teamClient";
 import type {
   ApprovalDecision,
   ApprovalId,
@@ -51,6 +52,7 @@ import type {
   WorktreeDiff,
   WorktreeEntry,
   WorktreeFileContent,
+  WorktreeInfo,
 } from "./types";
 
 export interface EventSubscriptionHandlers {
@@ -70,6 +72,7 @@ export interface EventSubscription {
 export interface OpenMirasimClient {
   readonly mode: "http" | "mock";
   readonly serverUrl: string;
+  readonly team?: TeamClient;
 
   /** Verify token against the server and return server metadata. */
   connect(): Promise<ServerInfo>;
@@ -184,6 +187,9 @@ export interface OpenMirasimClient {
   /** Resume a paused queue (`POST /api/v1/sessions/:id/queue/resume`). */
   resumeQueue(sessionId: SessionId): Promise<void>;
 
+  /** Read the session checkout's branch, base commit and removal status. */
+  getWorktree(sessionId: SessionId): Promise<WorktreeInfo>;
+
   /** Fetch live Git diff for a session's worktree (`GET /api/v1/sessions/:id/diff`). */
   getWorktreeDiff(sessionId: SessionId): Promise<WorktreeDiff>;
 
@@ -218,6 +224,7 @@ export interface OpenMirasimClient {
 
   listSchedules(): Promise<Schedule[]>;
   createSchedule(req: NewSchedule): Promise<Schedule>;
+  updateSchedule(scheduleId: ScheduleId, req: NewSchedule): Promise<Schedule>;
   setScheduleEnabled(scheduleId: ScheduleId, enabled: boolean): Promise<Schedule>;
   triggerSchedule(scheduleId: ScheduleId): Promise<ScheduleRun>;
   listScheduleRuns(scheduleId: ScheduleId, limit?: number): Promise<ScheduleRun[]>;

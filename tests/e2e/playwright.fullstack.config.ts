@@ -7,7 +7,7 @@ export default defineConfig({
   retries: 0,
   workers: 1,
   use: {
-    channel: "chrome",
+    channel: process.env.OM_E2E_CHROMIUM === "bundled" ? undefined : "chrome",
     headless: true,
     viewport: { width: 1440, height: 900 },
   },

@@ -513,6 +513,10 @@ impl<A: StreamCliAdapter> HarnessSession for StreamCliSession<A> {
         self.state.native_id()
     }
 
+    fn needs_history_replay(&self) -> bool {
+        self.state.native_id().is_none()
+    }
+
     async fn prompt(&self, prompt: Prompt) -> CoreResult<()> {
         if self.state.closed.load(Ordering::SeqCst) {
             return Err(CoreError::Harness(format!(

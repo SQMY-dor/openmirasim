@@ -4,7 +4,7 @@ use super::{Db, storage};
 use om_core::ids::{SessionId, SpaceId, WorkspaceId};
 use om_core::workspace::{WorkspaceSummary, WorktreeInfo};
 use om_core::{CoreError, CoreResult, now_ms};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// A workspace row plus server-internal fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,28 +160,8 @@ impl Db {
     }
 
     pub async fn insert_worktree(&self, wt: StoredWorktree) -> CoreResult<()> {
-        self.write(move |conn| {
-            let i = &wt.info;
-            conn.execute(
-                "INSERT INTO worktrees (session_id, workspace_id, path, branch, base_commit,
-                                        home_path, created_at, removed_at, git_dir)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    i.session_id.as_str(),
-                    i.workspace_id.as_ref().map(|w| w.as_str().to_owned()),
-                    i.path,
-                    i.branch,
-                    i.base_commit,
-                    wt.home_path,
-                    i.created_at,
-                    i.removed_at,
-                    wt.git_dir
-                ],
-            )
-            .map_err(storage)?;
-            Ok(())
-        })
-        .await
+        self.write(move |conn| insert_worktree_in(conn, &wt.info.session_id, &wt))
+            .await
     }
 
     /// The worktree of a session, if it has one.
@@ -232,4 +212,30 @@ impl Db {
         })
         .await
     }
+}
+
+pub(super) fn insert_worktree_in(
+    conn: &Connection,
+    session: &SessionId,
+    wt: &StoredWorktree,
+) -> CoreResult<()> {
+    let i = &wt.info;
+    conn.execute(
+        "INSERT INTO worktrees (session_id, workspace_id, path, branch, base_commit,
+                                home_path, created_at, removed_at, git_dir)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            session.as_str(),
+            i.workspace_id.as_ref().map(|id| id.as_str()),
+            i.path,
+            i.branch,
+            i.base_commit,
+            wt.home_path,
+            i.created_at,
+            i.removed_at,
+            wt.git_dir
+        ],
+    )
+    .map_err(storage)?;
+    Ok(())
 }

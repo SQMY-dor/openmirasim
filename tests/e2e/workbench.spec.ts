@@ -106,3 +106,56 @@ test.describe("OpenMirasim Web Workbench — Phase 0 Acceptance", () => {
     expect(consoleErrors).toEqual([]);
   });
 });
+
+test("split panes keep independent messages, controls and layout across a refresh", async ({ page }) => {
+  await page.goto("/");
+  await page.locator("#enter-demo-btn").click();
+  const seeded = "Phase 0 架构核对（演示会话）";
+  const titles = ["分屏甲", "分屏乙", "分屏丙"];
+  for (const title of titles) {
+    await page.locator("#new-session-btn").click();
+    await page.locator("#new-session-title").fill(title);
+    await page.locator("#confirm-create-session-btn").click();
+    await expect(page.locator("#active-session-title")).toHaveText(title);
+  }
+  await page.getByRole("tab", { name: "分屏" }).click();
+  const chooser = page.getByRole("combobox", { name: "添加会话到分屏" });
+  const pane = (name: string) => page.locator("[data-split-session]").filter({ has: page.getByRole("heading", { name }) });
+  const pinned = pane(titles[2]);
+  await expect(pinned).toHaveCount(1);
+  await chooser.selectOption({ label: titles[0] });
+  const first = pane(titles[0]);
+  await pinned.getByRole("textbox").fill("暂存的草稿");
+  await first.getByRole("textbox").fill("请运行分屏审批检查");
+  await first.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(first.locator('[data-approval-kind="allow_once"]')).toBeVisible();
+  await expect(pinned.locator("[data-approval-id]")).toHaveCount(0);
+  await expect(pinned.getByRole("textbox")).toHaveValue("暂存的草稿");
+  await first.locator('[data-approval-kind="allow_once"]').click();
+  await expect(first.locator('[data-turn-kind="assistant"]')).toHaveAttribute("data-completed", "true");
+  await first.getByRole("textbox").fill("检查另一次审批");
+  await first.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(first.locator('[data-approval-kind="allow_once"]')).toBeVisible();
+  await first.getByRole("button", { name: "中断回合" }).click();
+  await expect(first).toContainText("已中断");
+  await expect(pinned.locator('[data-turn-kind="user"]')).toHaveCount(0);
+  await chooser.selectOption({ label: titles[1] });
+  await chooser.selectOption({ label: seeded });
+  await expect(page.locator("[data-split-session]")).toHaveCount(4);
+  await expect(chooser).toBeDisabled();
+  await pane(titles[1]).getByRole("button", { name: "移出分屏 " + titles[1] }).click();
+  await expect(chooser.locator("option")).toHaveText(["添加会话…", titles[1]]);
+  await page.getByRole("button", { name: "上下排列" }).click();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "上下排列" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-split-session]")).toHaveCount(3);
+  await expect(first).toContainText("审批已通过");
+  await expect(first.locator('[data-turn-kind="user"]')).toHaveCount(2);
+  await page.setViewportSize({ width: 390, height: 780 });
+  const bounds = await page.locator("[data-split-session]").evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+  expect(bounds[1].top).toBeGreaterThanOrEqual(bounds[0].bottom);
+  expect(bounds[0].width).toBeLessThanOrEqual(390);
+  await pane(titles[0]).getByRole("button", { name: "单独打开 " + titles[0] }).click();
+  await expect(page.locator("#active-session-title")).toHaveText(titles[0]);
+  await expect(page.getByRole("tab", { name: "对话流" })).toHaveAttribute("aria-selected", "true");
+});

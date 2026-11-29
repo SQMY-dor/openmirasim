@@ -26,7 +26,7 @@ use om_core::auth::{Action, Principal};
 use om_core::ids::SessionId;
 use om_core::session::SessionStatus;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -39,9 +39,6 @@ const MAX_PTY_WS_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Periodic re-validation cadence for long-lived PTY WebSockets.
 const AUTH_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Minimum interval between DB auth checks on stdin/resize frames.
-const WRITE_REVALIDATE_THROTTLE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 pub struct PtyWsQuery {
@@ -136,18 +133,14 @@ pub(super) async fn ws_pty_handler(
     }
 
     let sid = SessionId::from(id);
-    let session = match gw.app.orchestrator.db().get_session(&sid).await {
-        Ok(s) if s.space_id == principal.space_id => s,
-        Ok(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                axum::Json(ApiError {
-                    code: ApiErrorCode::NotFound,
-                    message: format!("session {sid} not found"),
-                }),
-            )
-                .into_response();
-        }
+    let session = match gw
+        .app
+        .orchestrator
+        .db()
+        .visible_session(&sid, &principal)
+        .await
+    {
+        Ok(s) => s,
         Err(err) => {
             let api = ApiError::from(&err);
             let status =
@@ -156,7 +149,16 @@ pub(super) async fn ws_pty_handler(
         }
     };
 
-    let writable = principal.can(Action::PromptSession);
+    let writable = match gw
+        .app
+        .orchestrator
+        .db()
+        .can_control_session(&sid, &principal.member_id)
+        .await
+    {
+        Ok(writable) => writable,
+        Err(err) => return super::HttpApiError::from(err).into_response(),
+    };
     let session_ended = matches!(
         session.status,
         SessionStatus::Closed | SessionStatus::Failed
@@ -218,16 +220,19 @@ pub(super) async fn ws_pty_handler(
     };
 
     ws.max_message_size(MAX_PTY_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_pty_socket(socket, gw, principal, attachment, writable))
+        .on_upgrade(move |socket| {
+            handle_pty_socket(socket, gw, sid, principal, attachment, writable)
+        })
         .into_response()
 }
 
 async fn handle_pty_socket(
     socket: WebSocket,
     gw: GatewayState,
-    mut principal: Principal,
+    sid: SessionId,
+    principal: Principal,
     attachment: crate::pty::PtyAttachment,
-    mut writable: bool,
+    writable: bool,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(PTY_CLIENT_QUEUE_CAPACITY);
@@ -318,17 +323,11 @@ async fn handle_pty_socket(
 
     let mut revalidate_tick = tokio::time::interval(AUTH_REVALIDATE_INTERVAL);
     revalidate_tick.tick().await;
-    let mut last_auth_check = Instant::now();
-
     loop {
         tokio::select! {
             _ = revalidate_tick.tick() => {
                 match gw.auth.verify_principal(&principal).await {
-                    Ok(fresh) => {
-                        principal = fresh;
-                        writable = principal.can(Action::PromptSession);
-                        last_auth_check = Instant::now();
-                    }
+                    Ok(_) => {}
                     Err(e) => {
                         let _ = out_tx
                             .send(OutboundFrame::Control(ServerPtyControl::Error {
@@ -345,30 +344,14 @@ async fn handle_pty_socket(
                 };
                 match frame {
                     Message::Binary(bytes) => {
-                        if last_auth_check.elapsed() >= WRITE_REVALIDATE_THROTTLE {
-                            match gw.auth.verify_principal(&principal).await {
-                                Ok(fresh) => {
-                                    principal = fresh;
-                                    writable = principal.can(Action::PromptSession);
-                                    last_auth_check = Instant::now();
-                                }
-                                Err(e) => {
-                                    let _ = out_tx
-                                        .send(OutboundFrame::Control(ServerPtyControl::Error {
-                                            message: format!("session authentication expired: {e}"),
-                                        }))
-                                        .await;
-                                    break;
-                                }
-                            }
-                        }
+                        let Ok(writable) = writable_now(&gw, &sid, &principal).await else { break };
                         if writable {
                             if pty_writer.write_input(bytes).await.is_err() {
                                 break;
                             }
                         } else {
                             let _ = out_tx.try_send(OutboundFrame::Control(ServerPtyControl::Error {
-                                message: "read-only PTY attachment (Viewer role)".into(),
+                                message: "read-only PTY attachment".into(),
                             }));
                         }
                     }
@@ -376,16 +359,7 @@ async fn handle_pty_socket(
                         if let Ok(ctrl) = serde_json::from_str::<ClientPtyControl>(&txt) {
                             match ctrl {
                                 ClientPtyControl::Resize { cols, rows } => {
-                                    if last_auth_check.elapsed() >= WRITE_REVALIDATE_THROTTLE {
-                                        match gw.auth.verify_principal(&principal).await {
-                                            Ok(fresh) => {
-                                                principal = fresh;
-                                                writable = principal.can(Action::PromptSession);
-                                                last_auth_check = Instant::now();
-                                            }
-                                            Err(_) => break,
-                                        }
-                                    }
+                                    let Ok(writable) = writable_now(&gw, &sid, &principal).await else { break };
                                     if writable {
                                         let _ = pty_writer.resize(cols, rows).await;
                                     }
@@ -407,4 +381,17 @@ async fn handle_pty_socket(
     pump.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+async fn writable_now(
+    gw: &GatewayState,
+    sid: &SessionId,
+    principal: &Principal,
+) -> om_core::CoreResult<bool> {
+    let fresh = gw.auth.verify_principal(principal).await?;
+    gw.app
+        .orchestrator
+        .db()
+        .can_control_session(sid, &fresh.member_id)
+        .await
 }

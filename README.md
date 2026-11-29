@@ -28,6 +28,10 @@ OpenMirasim 是一个开源的、以**单台 Linux 裸金属中心服务器**为
 ## 文档导航
 
 - [系统架构设计](docs/architecture.md)：C/S 拓扑、核心领域模型、Harness 抽象、Linux 裸金属沙箱与 Monorepo 结构。
+- [共享模型额度](docs/shared-model-credits.md) 记录 Mirasim 的共享机制、本项目的服务端实现和启用方法。
+- 同一供应商有多份独立额度时，团队可以共用一个模型入口。[模型套餐池配置](docs/model-plan-pools.md)
+- [多人协作空间与 Mira Bot](docs/team-workspace.md) 说明加入空间、共享工作会话、派活和跟进的用法。
+- [外部 Agent 接入与共享](docs/external-agent-sharing.md) 说明批量登记 ACP 智能体，以及把空间助手接到外部客户端。
 - [技术栈与构建环境说明](docs/tech-stack.md)：详细选型依据、工具链版本约束与一键初始化说明。
 - [路线图与协作分工](docs/roadmap.md)：Phase 0–4 可复现 Demo 验收清单、hark（Opus 5.5）与 Antigravity 的模块分工及并行防冲突规范。
 - [架构与技术栈评审决议](docs/design-review.md)：R1–R7 评审意见与最终采纳结论。

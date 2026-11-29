@@ -1,7 +1,9 @@
 import {
   CalendarClock,
+  Inbox,
   LogOut,
   Moon,
+  MessagesSquare,
   Plug,
   Plus,
   Search,
@@ -29,6 +31,9 @@ interface SidebarProps {
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onOpenTeamConsole: () => void;
+  onOpenWorkspace?: () => void;
+  onOpenAttention?: () => void;
+  attentionCount?: number;
   onOpenAutomationConsole: () => void;
   onOpenHubConsole: () => void;
   onToggleTheme: () => void;
@@ -72,6 +77,9 @@ export function Sidebar({
   onSelectSession,
   onNewSession,
   onOpenTeamConsole,
+  onOpenWorkspace,
+  onOpenAttention,
+  attentionCount = 0,
   onOpenAutomationConsole,
   onOpenHubConsole,
   onToggleTheme,
@@ -161,6 +169,15 @@ export function Sidebar({
           </div>
         )}
 
+        {onOpenWorkspace && <div className="team-entry-wrap"><button className="team-workspace-entry btn" id="open-team-workspace"
+          onClick={() => { onCloseMobile(); onOpenWorkspace(); }}><MessagesSquare size={16} /><span>协作空间</span></button></div>}
+        {onOpenAttention && <div className="team-entry-wrap"><button className="team-workspace-entry btn"
+          id="open-attention-inbox" onClick={() => { onCloseMobile(); onOpenAttention(); }}>
+          <Inbox size={16} /><span>待处理</span>
+          {attentionCount > 0 && <span className="attention-nav-count" aria-label={`${attentionCount} 项待处理`}>
+            {attentionCount > 99 ? "99+" : attentionCount}
+          </span>}
+        </button></div>}
         <div className="phase4-nav-bar">
           <button
             type="button"

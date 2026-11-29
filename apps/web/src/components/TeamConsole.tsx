@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   KeyRound,
+  Link2,
   RefreshCw,
   ScrollText,
   Shield,
@@ -32,6 +33,7 @@ import {
   enableApprovalPush,
   readPushPreference,
 } from "../pwa/push";
+import { TeamInvitations } from "./TeamInvitations";
 
 interface TeamConsoleProps {
   open: boolean;
@@ -40,9 +42,10 @@ interface TeamConsoleProps {
   onClose: () => void;
   onPushStateChanged?: (enabled: boolean) => void;
   onSelfTokenRevoked?: () => void;
+  revision?: number;
 }
 
-type TeamTab = "members" | "tokens" | "security";
+type TeamTab = "members" | "tokens" | "security" | "invites";
 
 const ROLE_LABELS: Record<Role, string> = {
   owner: "Owner",
@@ -68,9 +71,11 @@ export function TeamConsole({
   onClose,
   onPushStateChanged,
   onSelfTokenRevoked,
+  revision = 0,
 }: TeamConsoleProps) {
   const [tab, setTab] = useState<TeamTab>("members");
   const [loading, setLoading] = useState(false);
+  const [inviteRefresh, setInviteRefresh] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const [members, setMembers] = useState<MemberRecord[]>([]);
@@ -176,8 +181,10 @@ export function TeamConsole({
         if (target) {
           await loadTokens(target);
         }
-      } else {
+      } else if (tab === "security") {
         await loadSecurity();
+      } else {
+        setInviteRefresh(n => n + 1);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载团队配置失败");
@@ -399,6 +406,8 @@ export function TeamConsole({
               成员 ({activeMemberCount}/{MAX_MEMBERS_PER_SPACE})
             </span>
           </button>
+          {client.team && canManageMembers && <button type="button" id="tab-team-invites" className={`drawer-tab ${tab === "invites" ? "active" : ""}`}
+            onClick={() => setTab("invites")}><Link2 size={13} />成员邀请</button>}
           <button
             type="button"
             id="tab-team-tokens"
@@ -426,6 +435,8 @@ export function TeamConsole({
         )}
 
         <div className="team-console-body">
+          {tab === "invites" && client.team && canManageMembers && <TeamInvitations
+            api={client.team} serverUrl={client.serverUrl} role={myRole} revision={revision + inviteRefresh} />}
           {tab === "members" && (
             <div className="drawer-section">
               {canManageMembers && (

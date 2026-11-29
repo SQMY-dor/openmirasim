@@ -1,5 +1,6 @@
 //! OpenMirasim CLI / scriptable `ctl` control plane / Ratatui `tui` client.
 
+mod acp_bridge;
 mod ctl;
 mod tui;
 
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 #[command(
     name = "om-cli",
     version = om_core::crate_version(),
-    about = "OpenMirasim command-line control plane (`ctl`) and Ratatui terminal client (`tui`)"
+    about = "OpenMirasim control plane, terminal dashboard, and shared assistant ACP bridge"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -22,6 +23,8 @@ struct Cli {
 enum TopCommand {
     /// Scriptable pure-JSON control plane for `om-server`.
     Ctl(Box<ctl::CtlArgs>),
+    /// Use a shared OpenMirasim assistant over ACP v1 stdio (OM_AGENT_SHARE_TOKEN).
+    Acp(acp_bridge::AcpArgs),
     /// Interactive Ratatui multi-session dashboard with direct `/ws/pty` terminal attach.
     Tui(tui::TuiArgs),
 }
@@ -30,6 +33,13 @@ enum TopCommand {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        TopCommand::Acp(args) => match acp_bridge::run(args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("om-cli acp: {err}");
+                ExitCode::FAILURE
+            }
+        },
         TopCommand::Ctl(args) => {
             let pretty = args.pretty;
             match ctl::run(*args).await {

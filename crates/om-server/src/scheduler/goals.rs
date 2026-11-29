@@ -101,27 +101,13 @@ impl GoalRunner {
     ) -> CoreResult<Goal> {
         let now = now_ms();
         let max_turns = new.validate(now)?;
+        self.db().require_session_control(session_id, by).await?;
         let session = self.db().get_session(session_id).await?;
         if matches!(
             session.status,
             SessionStatus::Failed | SessionStatus::Closed
         ) {
             return Err(CoreError::InvalidInput("the session has ended".into()));
-        }
-        let m = self
-            .db()
-            .get_member(by)
-            .await
-            .map_err(|_| CoreError::Forbidden("unknown member".into()))?;
-        if !m.is_active() || m.space_id != session.space_id {
-            return Err(CoreError::Forbidden(
-                "member is not active in this space".into(),
-            ));
-        }
-        if !m.role.can(Action::PromptSession) {
-            return Err(CoreError::Forbidden(
-                "role does not allow prompting sessions".into(),
-            ));
         }
         let done_marker = random_done_marker()?;
         let goal = self
@@ -213,20 +199,13 @@ impl GoalRunner {
     /// turn). The turn in progress, if any, keeps running; no further prompt is sent.
     pub async fn stop_goal(&self, id: &GoalId, by: &MemberId) -> CoreResult<Goal> {
         let goal = self.db().get_goal(id).await?;
-        let m = self
-            .db()
-            .get_member(by)
+        self.db()
+            .require_session_control(&goal.session_id, by)
             .await
-            .map_err(|_| CoreError::Forbidden("unknown member".into()))?;
-        if !m.is_active() || m.space_id != goal.space_id {
-            // Do not reveal goals of other spaces.
-            return Err(CoreError::NotFound(format!("goal {id}")));
-        }
-        if !m.role.can(Action::PromptSession) {
-            return Err(CoreError::Forbidden(
-                "role does not allow prompting sessions".into(),
-            ));
-        }
+            .map_err(|err| match err {
+                CoreError::NotFound(_) => CoreError::NotFound(format!("goal {id}")),
+                other => other,
+            })?;
         if goal.status.is_active() {
             self.end(
                 id,
@@ -548,6 +527,13 @@ impl GoalRunner {
                 return Ok(Next::End(GoalStatus::Stopped, "owner_disabled"));
             }
             Err(e) => return Err(e),
+        }
+        if !self
+            .db()
+            .can_control_session(&goal.session_id, &goal.created_by)
+            .await?
+        {
+            return Ok(Next::End(GoalStatus::Stopped, "owner_not_allowed"));
         }
         let next = Goal {
             turns_used,

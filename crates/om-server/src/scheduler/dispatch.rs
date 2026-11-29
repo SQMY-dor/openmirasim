@@ -105,6 +105,14 @@ impl Dispatcher {
                 )
             }
         };
+        for member in &turn_members {
+            self.db.require_session_control(&from.id, member).await?;
+        }
+        let source_policy = self.db.scoped_policy(&from.id).await?;
+        let private_owner = source_policy
+            .as_ref()
+            .filter(|(_, a)| a.private)
+            .map(|(owner, _)| owner);
         if depth > MAX_DISPATCH_DEPTH {
             return Err(CoreError::LimitExceeded(format!(
                 "dispatch chains are limited to {MAX_DISPATCH_DEPTH} hops"
@@ -113,6 +121,21 @@ impl Dispatcher {
 
         let (to_session, created_session, mode) = match &req.target {
             DispatchTarget::Session { session_id, mode } => {
+                for member in &turn_members {
+                    self.db.require_session_control(session_id, member).await?;
+                }
+                let target_policy = self.db.scoped_policy(session_id).await?;
+                let target_owner = target_policy
+                    .as_ref()
+                    .filter(|(_, a)| a.private)
+                    .map(|(owner, _)| owner);
+                // A dispatch records both session IDs on both streams. Only dispatch
+                // between DMs with the same audience, or between space-visible sessions.
+                if private_owner != target_owner {
+                    return Err(CoreError::Forbidden(
+                        "dispatch would expose a private session to a different audience".into(),
+                    ));
+                }
                 let to = self.db.get_session(session_id).await?;
                 if to.space_id != from.space_id {
                     return Err(CoreError::NotFound(format!("session {session_id}")));
@@ -139,10 +162,20 @@ impl Dispatcher {
                 } else {
                     None
                 };
-                let created = self
-                    .orch
-                    .create_session(from.space_id.clone(), config.clone(), session_owner)
-                    .await?;
+                let created = if let Some((_, settings)) = source_policy {
+                    self.orch
+                        .create_scoped_session(
+                            from.space_id.clone(),
+                            config.clone(),
+                            member_id.clone(),
+                            settings,
+                        )
+                        .await?
+                } else {
+                    self.orch
+                        .create_session(from.space_id.clone(), config.clone(), session_owner)
+                        .await?
+                };
                 (created.id, true, SubmitMode::Queue)
             }
         };

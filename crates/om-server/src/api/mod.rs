@@ -3,10 +3,20 @@
 //! [`crate::orchestrator::Orchestrator`], [`crate::auth::Auth`],
 //! [`crate::workspace::WorkspaceManager`], and [`crate::db::Db`].
 
+mod agent_shares;
+mod artifacts;
+mod attention;
 pub mod auth;
+mod credits;
 pub mod hub;
+mod issues;
 pub mod pty_ws;
 pub mod push;
+mod session_branches;
+mod session_sharing;
+mod team;
+mod team_invites;
+mod usage_dashboard;
 pub mod ws;
 
 use crate::auth::Auth;
@@ -115,6 +125,7 @@ pub(super) struct GatewayState {
     pub(super) goals: GoalRunner,
     pub(super) dispatcher: Dispatcher,
     pub(super) hub: HubStore,
+    pub(super) team: crate::team::TeamService,
     pub(super) probe_cache: ProbeCache,
 }
 
@@ -186,6 +197,7 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         goals,
         dispatcher,
         hub,
+        team: crate::team::TeamService::new(state.orchestrator.clone()),
         probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
@@ -202,10 +214,20 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
             get(list_member_tokens).post(issue_member_token),
         )
         .route("/tokens/{id}", delete(revoke_token))
+        .merge(team_invites::authenticated())
+        .merge(team::routes())
+        .merge(agent_shares::authenticated())
+        .merge(artifacts::routes())
+        .merge(attention::routes())
+        .merge(session_branches::routes())
+        .merge(issues::routes())
+        .merge(session_sharing::routes())
         // Harnesses & key proxy providers (W1-4 / W2-2)
         .route("/harnesses", get(list_harnesses))
         .route("/harnesses/probe", get(probe_harnesses))
         .route("/providers", get(list_providers))
+        .merge(credits::routes())
+        .merge(usage_dashboard::routes())
         // Workspaces (W1-2)
         .route("/workspaces", get(list_workspaces).post(register_workspace))
         .route("/workspaces/{id}", get(get_workspace))
@@ -284,7 +306,12 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .route("/healthz", get(healthz))
         .route("/ws/events", get(ws::ws_events_handler))
         .route("/ws/pty/{id}", get(pty_ws::ws_pty_handler))
-        .nest("/api/v1", api_routes);
+        .nest(
+            "/api/v1",
+            api_routes
+                .merge(team_invites::public())
+                .merge(agent_shares::external()),
+        );
 
     if let Some(dir) = &state.config.static_dir {
         let index = dir.join("index.html");
@@ -413,13 +440,25 @@ async fn ensure_session_in_space(
     principal: &Principal,
     sid: &SessionId,
 ) -> Result<om_core::session::SessionSummary, HttpApiError> {
-    let summary = gw.app.orchestrator.db().get_session(sid).await?;
-    if summary.space_id != principal.space_id {
-        return Err(HttpApiError::from(CoreError::NotFound(format!(
-            "session {sid}"
-        ))));
-    }
-    Ok(summary)
+    Ok(gw
+        .app
+        .orchestrator
+        .db()
+        .visible_session(sid, principal)
+        .await?)
+}
+
+async fn require_session_control(
+    gw: &GatewayState,
+    principal: &Principal,
+    sid: &SessionId,
+) -> ApiResult<()> {
+    Ok(gw
+        .app
+        .orchestrator
+        .db()
+        .require_session_control(sid, &principal.member_id)
+        .await?)
 }
 
 #[derive(Serialize)]
@@ -531,7 +570,11 @@ async fn list_harnesses(
 ) -> ApiResult<Json<ListHarnessesResponse>> {
     gw.auth.require(&principal, Action::ViewSessions)?;
     Ok(Json(ListHarnessesResponse {
-        harnesses: gw.app.orchestrator.registry().list(),
+        harnesses: gw
+            .app
+            .orchestrator
+            .registry()
+            .list_for_space(&principal.space_id),
     }))
 }
 
@@ -557,6 +600,12 @@ async fn probe_harnesses(
             fresh
         }
     };
+    let allowed = gw
+        .app
+        .orchestrator
+        .registry()
+        .list_for_space(&principal.space_id);
+    probes.retain(|probe| allowed.iter().any(|agent| agent.id == probe.id));
     if !principal.can(Action::ManageWorkspaces) {
         for report in &mut probes {
             report.binary_path = None;
@@ -618,8 +667,15 @@ async fn get_remote_screen(
     gw.auth.require(&principal, Action::ViewSessions)?;
     let sid = SessionId::from(id);
     ensure_session_in_space(&gw, &principal, &sid).await?;
-    // Viewers (lacking `PromptSession`) must never receive secret-bearing GUI takeover URLs.
-    if !principal.can(Action::PromptSession) {
+    // GUI takeover URLs grant control even when the workbench is read-only.
+    if !gw
+        .app
+        .orchestrator
+        .db()
+        .session_access(&sid, &principal)
+        .await?
+        .can_control
+    {
         return Ok(Json(RemoteScreenResponse {
             available: false,
             screen: None,
@@ -715,7 +771,7 @@ async fn remove_worktree(
     gw.auth.require(&principal, Action::CreateSession)?;
     let mgr = require_workspaces(&gw)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     if gw.app.orchestrator.is_session_live(&sid) || gw.pty.is_active(&sid) {
         return Err(HttpApiError::from(CoreError::InvalidInput(
             "cannot remove worktree while the session or PTY is still active; close it first"
@@ -800,7 +856,7 @@ async fn list_sessions(
         .app
         .orchestrator
         .db()
-        .list_sessions(&principal.space_id)
+        .list_visible_sessions(&principal)
         .await?;
     Ok(Json(ListSessionsResponse { sessions }))
 }
@@ -840,7 +896,7 @@ async fn resume_session(
 ) -> ApiResult<Json<om_core::session::SessionSummary>> {
     gw.auth.require(&principal, Action::CreateSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     let summary = gw.app.orchestrator.resume_session(&sid).await?;
     Ok(Json(summary))
 }
@@ -852,7 +908,7 @@ async fn close_session(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::CreateSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     gw.pty.kill(&sid);
     gw.app.orchestrator.close_session(&sid).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -892,7 +948,7 @@ async fn submit_prompt(
 ) -> ApiResult<Response> {
     gw.auth.require(&principal, Action::PromptSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     let actor = Some(principal.member_id.clone());
     if let Some(mode) = body.mode {
         let outcome = gw
@@ -917,7 +973,7 @@ async fn cancel_turn(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::PromptSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     gw.app.orchestrator.cancel_turn(&sid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -943,7 +999,7 @@ async fn withdraw_queued(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::PromptSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     gw.app
         .orchestrator
         .withdraw_queued(
@@ -963,7 +1019,7 @@ async fn move_queued(
 ) -> ApiResult<Json<ListQueueResponse>> {
     gw.auth.require(&principal, Action::PromptSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     let items = gw
         .app
         .orchestrator
@@ -979,7 +1035,7 @@ async fn resume_queue(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::PromptSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     gw.app.orchestrator.resume_queue(&sid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1028,6 +1084,7 @@ async fn resolve_approval(
             "approval {aid}"
         ))));
     }
+    require_session_control(&gw, &principal, &stored.record.session_id).await?;
     let record = gw
         .app
         .orchestrator
@@ -1069,7 +1126,7 @@ async fn clear_approval_rules(
 ) -> ApiResult<Json<ClearApprovalRulesResponse>> {
     gw.auth.require(&principal, Action::ManageApprovalRules)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     let cleared = gw
         .app
         .orchestrator
@@ -1190,7 +1247,7 @@ async fn kill_pty(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::CreateSession)?;
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     gw.pty.kill(&sid);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1276,6 +1333,17 @@ async fn ensure_schedule_in_space(
             "schedule {id}"
         ))));
     }
+    if let om_core::schedule::ScheduleTarget::Session { session_id, .. } = &s.target {
+        gw.app
+            .orchestrator
+            .db()
+            .visible_session(session_id, principal)
+            .await
+            .map_err(|err| match err {
+                CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
+                other => other,
+            })?;
+    }
     Ok(s)
 }
 
@@ -1284,7 +1352,12 @@ async fn list_schedules(
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<Json<ListSchedulesResponse>> {
     gw.auth.require(&principal, Action::ViewSessions)?;
-    let schedules = gw.scheduler.list(&principal.space_id).await?;
+    let schedules = gw
+        .app
+        .orchestrator
+        .db()
+        .list_visible_schedules(&principal.space_id, Some(principal.member_id))
+        .await?;
     Ok(Json(ListSchedulesResponse { schedules }))
 }
 
@@ -1357,7 +1430,19 @@ async fn list_schedule_runs(
     gw.auth.require(&principal, Action::ViewSessions)?;
     let sid = ScheduleId::from(id);
     ensure_schedule_in_space(&gw, &principal, &sid).await?;
-    let runs = gw.scheduler.runs(&sid, query.limit.unwrap_or(50)).await?;
+    let runs = gw
+        .app
+        .orchestrator
+        .db()
+        .list_visible_schedule_runs(
+            &sid,
+            query
+                .limit
+                .unwrap_or(50)
+                .clamp(1, crate::scheduler::MAX_RUNS_PAGE),
+            Some(principal.member_id),
+        )
+        .await?;
     Ok(Json(ListScheduleRunsResponse { runs }))
 }
 
@@ -1391,7 +1476,7 @@ async fn set_goal(
     Json(body): Json<NewGoal>,
 ) -> ApiResult<(StatusCode, Json<Goal>)> {
     let sid = SessionId::from(id);
-    ensure_session_in_space(&gw, &principal, &sid).await?;
+    require_session_control(&gw, &principal, &sid).await?;
     let goal = gw.goals.set_goal(&sid, &principal.member_id, body).await?;
     Ok((StatusCode::CREATED, Json(goal)))
 }

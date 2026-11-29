@@ -8,6 +8,8 @@
 //! - `OM_ALLOW_DIRECT_SANDBOX`: `1`/`true` to permit `SandboxMode::Direct` (refused unless `OM_BIND` is loopback)
 //! - `OM_REQUIRE_BWRAP`: `1`/`true` to fail startup if `bubblewrap` probing fails (default: fail when direct is disabled)
 //! - `OM_ENABLE_KEY_PROXY`: `1`/`true` to force-enable or `0`/`false` to disable loopback [`KeyProxy`] (default: auto-enabled whenever any upstream provider API key is detected in the environment)
+//! - `OM_MODEL_PLAN_POOLS_FILE`: optional JSON provider routes with multiple upstream API plans
+//! - `OM_MODEL_CREDIT_RATES_FILE`: optional JSON rates for the shared model credit pool
 //! - `OM_CGROUPS`: optional cgroups v2 mode for `bwrap` (`user` or `system`)
 //! - `OM_MEMORY_MAX_MB` / `OM_CPU_QUOTA_PERCENT` / `OM_PIDS_MAX`: optional default sandbox resource limits when `OM_CGROUPS` is enabled
 //! - `OM_ALLOW_LOOPBACK_PUSH`: `1`/`true` to allow loopback/localhost Web Push endpoints in local dev/test (default: disabled)
@@ -18,6 +20,7 @@
 //! - `OM_CORS_ORIGIN`: optional allowed CORS origin (e.g. `http://127.0.0.1:5173`)
 //! - `OM_SPACE_NAME`: default space name (default `default`)
 //! - `OM_FAKE_AGENT_BIN`: optional path to `om-fake-acp-agent` to register `"fake-acp"` harness
+//! - `OM_EXTERNAL_AGENTS_FILE`: host-controlled JSON list of ACP programs shared with the default space
 
 use om_core::proxy::ProviderKind;
 use om_core::sandbox::{CommandSpec, ResourceLimits};
@@ -27,15 +30,16 @@ use om_server::auth::Auth;
 use om_server::db::Db;
 use om_server::harness::{
     GuiBridgeConfig, GuiBridgeHarness, HarnessRegistry, RemoteScreenRegistry,
+    load_external_acp_agents,
 };
 use om_server::orchestrator::{Orchestrator, OrchestratorConfig};
-use om_server::proxy::{KeyProxy, ProviderConfig, ProxyConfig};
+use om_server::proxy::{CreditRates, KeyProxy, ProviderConfig, ProxyConfig, load_plan_pools};
 use om_server::pty::{PtyConfig, PtyManager};
 use om_server::sandbox::{BwrapConfig, BwrapSandbox, CgroupMode};
 use om_server::scheduler::{Dispatcher, GoalRunner, Scheduler};
 use om_server::workspace::{WorkspaceConfig, WorkspaceManager};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -248,8 +252,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Auto-enable loopback KeyProxy whenever any upstream provider API key is present in the
     // environment so raw upstream secrets never enter agent subprocesses by default.
-    let proxy_cfg = build_proxy_config_from_env();
+    let mut proxy_cfg = build_proxy_config_from_env();
+    let plan_pools_file = env_non_empty("OM_MODEL_PLAN_POOLS_FILE");
+    if let Some(path) = &plan_pools_file {
+        if env_opt_bool("OM_ENABLE_KEY_PROXY") == Some(false) {
+            return Err("OM_MODEL_PLAN_POOLS_FILE requires an enabled key proxy".into());
+        }
+        for provider in load_plan_pools(Path::new(path))? {
+            proxy_cfg.providers.retain(|old| old.id != provider.id);
+            proxy_cfg.providers.push(provider);
+        }
+    }
     let has_upstream_keys = !proxy_cfg.providers.is_empty();
+    let credit_rates = env_non_empty("OM_MODEL_CREDIT_RATES_FILE")
+        .map(|path| -> Result<CreditRates, Box<dyn std::error::Error>> {
+            let contents = std::fs::read(path)?;
+            Ok(serde_json::from_slice(&contents)
+                .map_err(|e| format!("invalid OM_MODEL_CREDIT_RATES_FILE: {e}"))?)
+        })
+        .transpose()?;
     let enable_key_proxy = match env_opt_bool("OM_ENABLE_KEY_PROXY") {
         Some(true) => true,
         Some(false) => {
@@ -278,11 +299,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    if credit_rates.is_some() && !enable_key_proxy {
+        return Err(
+            "OM_MODEL_CREDIT_RATES_FILE requires an enabled key proxy and provider keys".into(),
+        );
+    }
 
     let mut proxy_task = None;
     let key_proxy = if enable_key_proxy {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let (proxy, task) = KeyProxy::start(proxy_cfg, loopback).await?;
+        let (proxy, task) = if let Some(rates) = credit_rates {
+            KeyProxy::start_with_credit_pool(proxy_cfg, loopback, db.clone(), rates).await?
+        } else {
+            KeyProxy::start(proxy_cfg, loopback).await?
+        };
         proxy_task = Some(task);
         Some(proxy)
     } else {
@@ -310,6 +340,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         false
     };
+
+    if let Some(path) = env_non_empty("OM_EXTERNAL_AGENTS_FILE") {
+        let count = load_external_acp_agents(Path::new(&path), &registry, &default_space_id)?;
+        tracing::info!(agents = count, "registered external ACP agent programs");
+    }
 
     let mut orchestrator = Orchestrator::new(
         db,

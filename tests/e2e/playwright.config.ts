@@ -7,7 +7,7 @@ export default defineConfig({
   retries: 0,
   use: {
     baseURL: "http://127.0.0.1:4173",
-    channel: "chrome",
+    channel: process.env.OM_E2E_CHROMIUM === "bundled" ? undefined : "chrome",
     headless: true,
     viewport: { width: 1440, height: 900 },
   },

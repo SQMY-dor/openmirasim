@@ -114,6 +114,14 @@ pub trait Harness: Send + Sync {
     fn id(&self) -> &str;
     /// Static capabilities of sessions this harness creates.
     fn capabilities(&self) -> HarnessCapabilities;
+    /// Whether this adapter applies a per-session model override to its runner.
+    fn supports_model_override(&self) -> bool {
+        false
+    }
+    /// Whether its launch configuration injects operator model credentials into the child.
+    fn has_private_provider_env(&self) -> bool {
+        false
+    }
     /// Spawns (or resumes) one agent session.
     async fn start(&self, ctx: StartContext) -> CoreResult<StartedSession>;
 }
@@ -123,6 +131,11 @@ pub trait Harness: Send + Sync {
 pub trait HarnessSession: Send + Sync {
     /// The agent's own session id, when known.
     fn native_session_id(&self) -> Option<String>;
+
+    /// True when the next prompt starts a fresh process with no native continuation.
+    fn needs_history_replay(&self) -> bool {
+        false
+    }
 
     /// Starts a turn. Returns once accepted; completion arrives as `TurnEnded`.
     async fn prompt(&self, prompt: Prompt) -> CoreResult<()>;

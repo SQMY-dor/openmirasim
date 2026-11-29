@@ -10,6 +10,7 @@
 pub mod cc;
 pub mod codexcli;
 pub mod dsh;
+mod external;
 pub mod gui_bridge;
 pub mod mock;
 pub mod opencode;
@@ -19,6 +20,7 @@ pub mod stream_cli;
 pub use cc::{ClaudeCodeConfig, ClaudeCodeHarness, cc_harness, probe_cc};
 pub use codexcli::{CodexCliConfig, CodexCliHarness, codexcli_harness, probe_codexcli};
 pub use dsh::{DshConfig, dsh_harness, probe_dsh};
+pub use external::load_external_acp_agents;
 pub use gui_bridge::{
     GuiBridgeConfig, GuiBridgeHarness, GuiBridgeProbe, RemoteScreenInfo, RemoteScreenRegistry,
     probe_gui_bridge,
@@ -28,6 +30,7 @@ pub use opencode::{OpenCodeConfig, OpenCodeProbe, opencode_harness, probe_openco
 pub use probe::CliProbe;
 
 use om_core::harness::{Harness, HarnessCapabilities};
+use om_core::ids::SpaceId;
 use om_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -38,6 +41,14 @@ use std::sync::{Arc, RwLock};
 pub struct HarnessDescriptor {
     pub id: String,
     pub capabilities: HarnessCapabilities,
+    #[serde(default)]
+    pub supports_model_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Live host availability report for one harness.
@@ -54,7 +65,40 @@ pub struct HarnessProbeReport {
 /// Thread-safe registry of configured [`Harness`] factories.
 #[derive(Clone, Default)]
 pub struct HarnessRegistry {
-    inner: Arc<RwLock<BTreeMap<String, Arc<dyn Harness>>>>,
+    inner: Arc<RwLock<BTreeMap<String, RegistryEntry>>>,
+}
+
+struct RegistryEntry {
+    harness: Arc<dyn Harness>,
+    external: Option<ExternalAgentInfo>,
+}
+
+struct ExternalAgentInfo {
+    space_id: SpaceId,
+    name: String,
+    description: String,
+}
+
+impl RegistryEntry {
+    fn visible(&self, space: &SpaceId) -> bool {
+        self.external
+            .as_ref()
+            .is_none_or(|entry| &entry.space_id == space)
+    }
+
+    fn descriptor(&self) -> HarnessDescriptor {
+        HarnessDescriptor {
+            id: self.harness.id().to_owned(),
+            capabilities: self.harness.capabilities(),
+            supports_model_override: self.harness.supports_model_override(),
+            display_name: self.external.as_ref().map(|entry| entry.name.clone()),
+            description: self
+                .external
+                .as_ref()
+                .map(|entry| entry.description.clone()),
+            source: self.external.as_ref().map(|_| "external_acp".to_owned()),
+        }
+    }
 }
 
 impl HarnessRegistry {
@@ -108,12 +152,21 @@ impl HarnessRegistry {
     /// Registers or replaces a harness under its [`Harness::id`].
     pub fn register(&self, harness: Arc<dyn Harness>) {
         if let Ok(mut map) = self.inner.write() {
-            map.insert(harness.id().to_string(), harness);
+            map.insert(
+                harness.id().to_string(),
+                RegistryEntry {
+                    harness,
+                    external: None,
+                },
+            );
         }
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Harness>> {
-        self.inner.read().ok().and_then(|map| map.get(id).cloned())
+        self.inner
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).map(|entry| entry.harness.clone()))
     }
 
     pub fn require(&self, id: &str) -> CoreResult<Arc<dyn Harness>> {
@@ -124,12 +177,27 @@ impl HarnessRegistry {
     pub fn list(&self) -> Vec<HarnessDescriptor> {
         self.inner
             .read()
+            .map(|map| map.values().map(RegistryEntry::descriptor).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn require_for_space(&self, id: &str, space: &SpaceId) -> CoreResult<Arc<dyn Harness>> {
+        self.inner
+            .read()
+            .map_err(|_| CoreError::Storage("agent registry unavailable".into()))?
+            .get(id)
+            .filter(|entry| entry.visible(space))
+            .map(|entry| entry.harness.clone())
+            .ok_or_else(|| CoreError::NotFound(format!("harness '{id}' is not registered here")))
+    }
+
+    pub fn list_for_space(&self, space: &SpaceId) -> Vec<HarnessDescriptor> {
+        self.inner
+            .read()
             .map(|map| {
                 map.values()
-                    .map(|h| HarnessDescriptor {
-                        id: h.id().to_string(),
-                        capabilities: h.capabilities(),
-                    })
+                    .filter(|entry| entry.visible(space))
+                    .map(RegistryEntry::descriptor)
                     .collect()
             })
             .unwrap_or_default()

@@ -20,6 +20,7 @@ import {
   saveServerProfile,
 } from "../desktop/tauriBridge";
 import type { ServerProfile } from "../protocol/types";
+import { hasJoinInProgress, JoinSpace } from "./JoinSpace";
 
 interface ConnectViewProps {
   initialServerUrl: string;
@@ -49,6 +50,7 @@ export function ConnectView({
   const [localError, setLocalError] = useState<string | null>(null);
   const selectReqRef = useRef(0);
   const desktopMode = isTauriDesktop();
+  const [joining, setJoining] = useState(hasJoinInProgress);
 
   useEffect(() => {
     void listServerProfiles()
@@ -147,11 +149,14 @@ export function ConnectView({
         </div>
 
         <p className="connect-subtitle">
-          连接到团队的 Linux 中心服务器（<code>om-server</code>），使用设备 Token（
-          <code>omt_…</code>）或引导 Token 接入实时事件流与原生终端。
+          {joining ? "使用队友发来的邀请加入协作空间。" : "连接团队服务器，进入频道、助手和工作会话。"}
         </p>
+        <div className="join-switch" aria-label="进入空间的方式">
+          <button type="button" aria-pressed={!joining} onClick={() => setJoining(false)}>使用访问令牌</button>
+          <button type="button" aria-pressed={joining} onClick={() => setJoining(true)}>使用邀请加入</button>
+        </div>
 
-        {profiles.length > 0 && (
+        {!joining && profiles.length > 0 && (
           <div className="profile-bar" id="server-profiles-bar">
             <div className="profile-bar-label">已保存服务器 Profile</div>
             <div className="profile-chips">
@@ -187,7 +192,7 @@ export function ConnectView({
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)}>
+        {joining ? <JoinSpace initialServerUrl={initialServerUrl} onConnect={onConnectServer} /> : <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
             <label htmlFor="server-url-input">中心服务器地址</label>
             <input
@@ -268,7 +273,7 @@ export function ConnectView({
               <span>进入本地 Mock 演示模式</span>
             </button>
           </div>
-        </form>
+        </form>}
       </section>
     </main>
   );

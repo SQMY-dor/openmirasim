@@ -9,6 +9,8 @@ import {
 } from "../protocol/types";
 
 interface ComposerProps {
+  idPrefix?: string;
+  textareaLabel?: string;
   status: SessionStatus;
   disabled: boolean;
   queue: QueuedPrompt[];
@@ -21,6 +23,8 @@ interface ComposerProps {
 }
 
 export function Composer({
+  idPrefix = "",
+  textareaLabel,
   status,
   disabled,
   queue,
@@ -102,7 +106,7 @@ export function Composer({
   return (
     <div className="composer-wrap">
       {(queue.length > 0 || queuePaused) && (
-        <div className="queue-strip" id="prompt-queue-strip">
+        <div className="queue-strip" id={idPrefix + "prompt-queue-strip"}>
           <div className="queue-strip-head">
             <span>
               待执行队列（{queue.length}）{queuePaused ? " · 已暂停" : ""}
@@ -110,7 +114,8 @@ export function Composer({
             {queuePaused && (
               <button
                 type="button"
-                id="resume-queue-btn"
+                id={idPrefix + "resume-queue-btn"}
+                disabled={disabled}
                 className="btn btn-primary btn-sm"
                 onClick={() => void onResumeQueue()}
               >
@@ -131,6 +136,7 @@ export function Composer({
                     type="button"
                     className="icon-btn"
                     title="置顶优先执行"
+                    disabled={disabled}
                     onClick={() => void onMoveQueued(item.id, 0)}
                   >
                     <ArrowUpToLine size={12} />
@@ -140,6 +146,7 @@ export function Composer({
                   type="button"
                   className="icon-btn"
                   title="撤回"
+                  disabled={disabled}
                   onClick={() => void onWithdrawQueued(item.id)}
                 >
                   <X size={12} />
@@ -153,7 +160,8 @@ export function Composer({
       <form className="composer-box" onSubmit={handleSubmit}>
         <textarea
           ref={textareaRef}
-          id="prompt-textarea"
+          id={idPrefix + "prompt-textarea"}
+          aria-label={textareaLabel}
           className="composer-textarea"
           rows={2}
           value={text}
@@ -171,7 +179,7 @@ export function Composer({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {useQueueMode && (
               <select
-                id="submit-mode-select"
+                id={idPrefix + "submit-mode-select"}
                 className="select select-compact"
                 value={mode}
                 onChange={(e) => setMode(e.target.value as SubmitMode)}
@@ -185,7 +193,8 @@ export function Composer({
 
             {isActive && (
               <button
-                id="cancel-turn-btn"
+                id={idPrefix + "cancel-turn-btn"}
+                disabled={disabled}
                 type="button"
                 className="btn btn-danger btn-sm"
                 onClick={() => void onCancel()}
@@ -196,7 +205,7 @@ export function Composer({
             )}
 
             <button
-              id="send-prompt-btn"
+              id={idPrefix + "send-prompt-btn"}
               type="submit"
               className="btn btn-primary btn-sm"
               disabled={cannotSend || sending || !text.trim()}

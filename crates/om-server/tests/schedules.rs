@@ -13,15 +13,16 @@ use om_core::harness::{
 };
 use om_core::ids::{MemberId, SessionId, SpaceId};
 use om_core::now_ms;
-use om_core::queue::{SubmitMode, SubmitOutcome};
+use om_core::queue::{QueueRemoval, SubmitMode, SubmitOutcome};
 use om_core::sandbox::{CommandSpec, SandboxMode};
 use om_core::schedule::{
-    MissedRunPolicy, NewSchedule, OverlapPolicy, RunOutcome, ScheduleSpec, ScheduleTarget,
-    SkipReason,
+    MissedRunPolicy, NewSchedule, OverlapPolicy, RunOutcome, ScheduleExecution, ScheduleRun,
+    ScheduleSpec, ScheduleTarget, SkipReason,
 };
 use om_core::session::{SessionConfig, SessionStatus, StopReason};
 use om_server::acp::AcpHarness;
 use om_server::db::Db;
+use om_server::harness::MockHarness;
 use om_server::orchestrator::{HarnessRegistry, Orchestrator, OrchestratorConfig};
 use om_server::scheduler::Scheduler;
 use om_server::stream::ReceiverStream;
@@ -142,6 +143,7 @@ async fn fixture() -> Fx {
     let received = Received::default();
     let r = HarnessRegistry::new();
     r.register(Arc::new(HoldHarness(received.clone())));
+    r.register(Arc::new(MockHarness::instant()));
     r.register(Arc::new(AcpHarness::new(
         "broken",
         CommandSpec::new("/nonexistent/agent"),
@@ -355,6 +357,187 @@ async fn new_session_target_starts_a_session_and_respects_overlap() {
 }
 
 #[tokio::test]
+async fn history_tracks_each_queued_delivery_even_when_a_later_turn_is_running() {
+    let f = fixture().await;
+    let sid = idle_session(&f).await;
+    f.orch
+        .send_prompt(
+            &sid,
+            None,
+            Prompt::text("hold unrelated turn"),
+            SubmitMode::Queue,
+        )
+        .await
+        .unwrap();
+    let s = f
+        .sched
+        .create(
+            f.space.clone(),
+            &f.member,
+            new_schedule(
+                "queued history",
+                every_minute(now_ms() + 60_000),
+                ScheduleTarget::Session {
+                    session_id: sid.clone(),
+                    prompt: Prompt::text("finish this"),
+                    mode: SubmitMode::Queue,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        f.sched.trigger(&s.id, &f.member),
+        f.sched.trigger(&s.id, &f.member)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.execution, Some(ScheduleExecution::Queued));
+    assert_eq!(b.execution, Some(ScheduleExecution::Queued));
+    f.orch
+        .withdraw_queued(
+            &sid,
+            b.outcome.queued_id().unwrap().clone(),
+            Some(f.member.clone()),
+        )
+        .await
+        .unwrap();
+    f.orch.cancel_turn(&sid).await.unwrap();
+    wait_status(&f, &sid, SessionStatus::Idle).await;
+    f.orch.resume_queue(&sid).await.unwrap();
+    wait_status(&f, &sid, SessionStatus::Idle).await;
+    f.orch
+        .send_prompt(
+            &sid,
+            None,
+            Prompt::text("hold later turn"),
+            SubmitMode::Queue,
+        )
+        .await
+        .unwrap();
+    let history = f.sched.runs(&s.id, 10).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(matches!(
+        history.iter().find(|r| r.id == a.id).unwrap().execution,
+        Some(ScheduleExecution::Finished {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+    assert!(matches!(
+        history.iter().find(|r| r.id == b.id).unwrap().execution,
+        Some(ScheduleExecution::QueueEnded {
+            reason: QueueRemoval::Withdrawn { .. },
+            ..
+        })
+    ));
+    assert_eq!(
+        f.received.get(),
+        ["hold unrelated turn", "finish this", "hold later turn"]
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_fresh_runs_skip_overlap_and_preserve_the_first_result() {
+    let f = fixture().await;
+    let s = f
+        .sched
+        .create(
+            f.space.clone(),
+            &f.member,
+            new_schedule(
+                "fresh history",
+                every_minute(now_ms() + 60_000),
+                new_session_target("hold", "hold review"),
+            ),
+        )
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        f.sched.trigger(&s.id, &f.member),
+        f.sched.trigger(&s.id, &f.member)
+    );
+    let runs = [a.unwrap(), b.unwrap()];
+    assert_eq!(
+        runs.iter()
+            .filter(|r| matches!(
+                r.outcome,
+                RunOutcome::Skipped {
+                    reason: SkipReason::PreviousRunActive
+                }
+            ))
+            .count(),
+        1
+    );
+    let first = runs
+        .iter()
+        .find(|r| matches!(r.execution, Some(ScheduleExecution::Running { .. })))
+        .unwrap();
+    let sid = first.outcome.session_id().unwrap();
+    f.orch.cancel_turn(sid).await.unwrap();
+    wait_status(&f, sid, SessionStatus::Idle).await;
+    let next = f.sched.trigger(&s.id, &f.member).await.unwrap();
+    assert!(matches!(
+        next.execution,
+        Some(ScheduleExecution::Running { .. })
+    ));
+    assert_ne!(next.outcome.session_id(), Some(sid));
+    let history = f.sched.runs(&s.id, 10).await.unwrap();
+    assert!(matches!(
+        history.iter().find(|r| r.id == first.id).unwrap().execution,
+        Some(ScheduleExecution::Finished {
+            stop_reason: StopReason::Cancelled,
+            ..
+        })
+    ));
+    assert_eq!(f.sched.get(&s.id).await.unwrap().next_run_at, s.next_run_at);
+}
+
+#[tokio::test]
+async fn fresh_run_history_distinguishes_approval_and_harness_failure() {
+    let f = fixture().await;
+    let spec = every_minute(now_ms() + 60_000);
+    let s = f
+        .sched
+        .create(
+            f.space.clone(),
+            &f.member,
+            new_schedule(
+                "review",
+                spec.clone(),
+                new_session_target("mock", "approve"),
+            ),
+        )
+        .await
+        .unwrap();
+    let first = f.sched.trigger(&s.id, &f.member).await.unwrap();
+    let id = first.outcome.session_id().unwrap();
+    wait_status(&f, id, SessionStatus::WaitingApproval).await;
+    assert!(matches!(
+        f.sched.runs(&s.id, 1).await.unwrap()[0].execution,
+        Some(ScheduleExecution::WaitingApproval { .. })
+    ));
+    let mut edit = new_schedule("review", spec, new_session_target("mock", "fail"));
+    edit.overlap = OverlapPolicy::Allow;
+    f.sched.update(&s.id, &f.member, edit).await.unwrap();
+    let second = f.sched.trigger(&s.id, &f.member).await.unwrap();
+    wait_status(
+        &f,
+        second.outcome.session_id().unwrap(),
+        SessionStatus::Idle,
+    )
+    .await;
+    let history = f.sched.runs(&s.id, 5).await.unwrap();
+    assert!(matches!(
+        history.iter().find(|r| r.id == first.id).unwrap().execution,
+        Some(ScheduleExecution::WaitingApproval { .. })
+    ));
+    assert!(
+        matches!(&history.iter().find(|r| r.id == second.id).unwrap().execution,
+        Some(ScheduleExecution::Finished { stop_reason: StopReason::Failed, error: Some(e), .. }) if e.contains("simulated failure"))
+    );
+}
+
+#[tokio::test]
 async fn owner_is_checked_at_create_and_at_every_fire() {
     let f = fixture().await;
     let viewer =
@@ -545,7 +728,18 @@ async fn once_pause_trigger_delete_and_failures() {
     assert!(run.manual);
     assert!(matches!(run.outcome, RunOutcome::SessionStarted { .. }));
     assert_eq!(f.sched.get(&s.id).await.unwrap().next_run_at, s.next_run_at);
-    assert_eq!(f.sched.runs(&s.id, 10).await.unwrap()[0], run);
+    let recorded = f.sched.runs(&s.id, 10).await.unwrap().remove(0);
+    // The run record stays stable as its live execution progresses.
+    assert_eq!(
+        ScheduleRun {
+            execution: None,
+            ..recorded
+        },
+        ScheduleRun {
+            execution: None,
+            ..run
+        },
+    );
 
     f.sched.delete(&s.id, &f.member).await.unwrap();
     assert!(matches!(

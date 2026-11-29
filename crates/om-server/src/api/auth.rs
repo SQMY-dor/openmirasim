@@ -16,6 +16,7 @@ use crate::auth::Auth;
 use crate::db::Db;
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
+use om_core::agent_shares::AGENT_SHARE_PREFIX;
 use om_core::auth::{Principal, Role, TOKEN_PREFIX};
 use om_core::ids::{SpaceId, TokenId};
 use om_core::{CoreError, CoreResult};
@@ -135,7 +136,7 @@ pub async fn authenticate_secret(
     candidate: &str,
 ) -> CoreResult<Principal> {
     let trimmed = candidate.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with(AGENT_SHARE_PREFIX) {
         return Err(CoreError::Unauthenticated(
             "invalid or missing access token".into(),
         ));

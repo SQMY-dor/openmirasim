@@ -41,7 +41,7 @@ fn token_from_row(r: &Row<'_>) -> rusqlite::Result<DeviceTokenRecord> {
     })
 }
 
-fn get_member_in(conn: &Connection, id: &MemberId) -> CoreResult<MemberRecord> {
+pub(super) fn get_member_in(conn: &Connection, id: &MemberId) -> CoreResult<MemberRecord> {
     conn.query_row(
         &format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"),
         [id.as_str()],
@@ -88,7 +88,7 @@ fn ensure_not_last_owner(conn: &Connection, member: &MemberRecord) -> CoreResult
     Ok(())
 }
 
-fn insert_member(
+pub(super) fn insert_member(
     conn: &Connection,
     space_id: &SpaceId,
     display_name: &str,
@@ -128,7 +128,7 @@ fn insert_member(
     Ok(member)
 }
 
-fn insert_token(
+pub(super) fn insert_token(
     conn: &Connection,
     member: &MemberRecord,
     token_hash: &str,
@@ -227,7 +227,7 @@ impl Authorize {
 /// Runs `auth` against the actor's current row (and optional device token): it must be
 /// active, usable, and in the target's space (other spaces look like `NotFound`).
 /// Returns the caller's token expiry ceiling when authenticated via a device token.
-fn authorize_in(
+pub(super) fn authorize_in(
     conn: &Connection,
     auth: Option<Authorize>,
     space: &SpaceId,

@@ -45,6 +45,15 @@ pub fn apply_safe_base_env(mut spec: CommandSpec) -> CommandSpec {
     spec
 }
 
+/// These adapter settings can carry a host provider key or an opaque OpenCode
+/// configuration. Check the captured launch settings without reading or logging secrets.
+pub(crate) fn private_provider_setting(name: &str, value: &str) -> bool {
+    !value.is_empty()
+        && (name.ends_with("_API_KEY")
+            || name.ends_with("_AUTH_TOKEN")
+            || matches!(name, "OPENCODE_CONFIG" | "OPENCODE_CONFIG_CONTENT"))
+}
+
 /// Reads a trimmed, non-empty string override from `env_key`, falling back to `default`.
 pub fn env_binary_or(env_key: &str, default: &str) -> String {
     std::env::var(env_key)

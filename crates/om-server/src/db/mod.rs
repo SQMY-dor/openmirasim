@@ -9,16 +9,27 @@
 //! - Readers run on `spawn_blocking` with read-only connections; WAL lets them proceed
 //!   while the writer commits.
 
+pub(crate) mod agent_shares;
+mod artifacts;
+mod attention;
 mod audit;
+pub(crate) mod credits;
 mod members;
 pub use audit::{ApprovalRule, AuditEntry};
 pub use members::{Authorize, TOKEN_TOUCH_INTERVAL_MS};
 mod goals;
 pub use goals::TurnContext;
+mod issues;
 mod migrations;
 mod schedules;
+pub(crate) mod session_branches;
+pub(crate) mod session_sharing;
+pub(crate) mod team;
+mod team_invites;
+pub(crate) mod team_tasks;
 #[cfg(test)]
 mod tests;
+mod usage_dashboard;
 mod workspaces;
 
 pub use workspaces::{StoredWorkspace, StoredWorktree};
@@ -27,6 +38,7 @@ use om_core::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus};
 use om_core::event::{EventPayload, SessionEvent};
 use om_core::ids::{ApprovalId, MemberId, SessionId, SpaceId};
 use om_core::session::{SessionConfig, SessionStatus, SessionSummary};
+use om_core::session_sharing::ScopedSessionAccess;
 use om_core::{CoreError, CoreResult, now_ms};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -348,6 +360,18 @@ impl Db {
         config: SessionConfig,
         created_by: Option<MemberId>,
     ) -> CoreResult<(SessionSummary, SessionEvent)> {
+        self.create_session_with_access(space_id, config, created_by, None, None)
+            .await
+    }
+
+    pub(crate) async fn create_session_with_access(
+        &self,
+        space_id: SpaceId,
+        config: SessionConfig,
+        created_by: Option<MemberId>,
+        access: Option<ScopedSessionAccess>,
+        setup: Option<session_branches::SessionSetup>,
+    ) -> CoreResult<(SessionSummary, SessionEvent)> {
         self.write(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
             let id = SessionId::new();
@@ -364,6 +388,21 @@ impl Db {
                 ],
             )
             .map_err(storage)?;
+            if let Some(settings) = access {
+                session_sharing::insert_policy(&tx, &id, &space_id, created_by.as_ref(), settings)?;
+            }
+            if let Some(setup) = setup {
+                match setup.origin {
+                    Some(session_branches::SessionOrigin::Guest(share_id)) => {
+                        agent_shares::bind_session(&tx, &share_id, &id, &space_id, created_by.as_ref(), access, &config)?;
+                    }
+                    Some(session_branches::SessionOrigin::Branch(seed)) => session_branches::bind(&tx, &id, &seed)?,
+                    None => {}
+                }
+                if let Some(wt) = setup.worktree {
+                    workspaces::insert_worktree_in(&tx, &id, &wt)?;
+                }
+            }
             let mut events = append_in_tx(
                 &tx,
                 &id,
@@ -544,6 +583,13 @@ impl Db {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(storage)?;
+            let stored = load_approval(&tx, &approval_id)?;
+            session_sharing::require_scoped_actor_in(
+                &tx,
+                &stored.record.session_id,
+                resolved_by.as_ref(),
+                om_core::auth::Action::ResolveApproval,
+            )?;
             let outcome = resolve_in_tx(&tx, &approval_id, decision, resolved_by, None)?;
             tx.commit().map_err(storage)?;
             Ok(outcome)

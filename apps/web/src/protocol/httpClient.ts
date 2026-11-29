@@ -4,6 +4,7 @@ import {
   type EventSubscriptionHandlers,
   type OpenMirasimClient,
 } from "./client";
+import { readJson, TeamClient } from "./teamClient";
 import {
   WIRE_PROTOCOL_VERSION,
   type ApiError,
@@ -75,6 +76,7 @@ import {
   type WorktreeDiff,
   type WorktreeEntry,
   type WorktreeFileContent,
+  type WorktreeInfo,
 } from "./types";
 
 const WS_PING_INTERVAL_MS = 25_000;
@@ -98,6 +100,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
   readonly mode = "http" as const;
   readonly serverUrl: string;
   private readonly token: string;
+  team?: TeamClient;
 
   constructor(serverUrl: string, token: string) {
     this.serverUrl = serverUrl.replace(/\/+$/, "");
@@ -119,28 +122,14 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
       },
     });
 
-    if (!res.ok) {
-      let detail = `HTTP ${res.status} ${res.statusText}`;
-      try {
-        const body = (await res.json()) as Partial<ApiError>;
-        if (body.message) {
-          detail = body.code ? `[${body.code}] ${body.message}` : body.message;
-        }
-      } catch {
-        // ignore non-JSON error body
-      }
-      throw new Error(detail);
-    }
-
-    if (res.status === 204) {
-      return undefined as T;
-    }
-
-    return (await res.json()) as T;
+    return readJson<T>(res);
   }
 
   async connect(): Promise<ServerInfo> {
     await this.getMe();
+    const team = new TeamClient((path, init) => this.request(`/api/v1${path}`, init));
+    const overview = await team.overview().catch(() => null);
+    this.team = overview && Array.isArray(overview.rooms) ? team : undefined;
     let serverVersion = "0.1.0";
     try {
       const res = await fetch(`${this.serverUrl}/healthz`);
@@ -155,7 +144,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
     }
     return {
       serverVersion,
-      spaceLabel: "OpenMirasim Space",
+      spaceLabel: overview?.name || "OpenMirasim Space",
     };
   }
 
@@ -433,6 +422,12 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
     );
   }
 
+  async getWorktree(sessionId: SessionId): Promise<WorktreeInfo> {
+    return this.request<WorktreeInfo>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/worktree`
+    );
+  }
+
   async getWorktreeDiff(sessionId: SessionId): Promise<WorktreeDiff> {
     return this.request<WorktreeDiff>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/diff`
@@ -530,6 +525,13 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
   async createSchedule(req: NewSchedule): Promise<Schedule> {
     return this.request<Schedule>("/api/v1/schedules", {
       method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async updateSchedule(scheduleId: ScheduleId, req: NewSchedule): Promise<Schedule> {
+    return this.request<Schedule>(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: "PUT",
       body: JSON.stringify(req),
     });
   }

@@ -243,6 +243,13 @@ async fn handle_incoming(state: Arc<State>, mut incoming: mpsc::Receiver<Incomin
 
 #[async_trait]
 impl Harness for AcpHarness {
+    fn has_private_provider_env(&self) -> bool {
+        self.command
+            .env
+            .iter()
+            .any(|(name, value)| crate::harness::probe::private_provider_setting(name, value))
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

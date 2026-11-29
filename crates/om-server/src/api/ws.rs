@@ -267,26 +267,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mut princ
                             }
                         }
 
-                        // Enforce space isolation: sessions from another space appear as NotFound.
-                        match state.orchestrator.db().get_session(&session_id).await {
-                            Ok(summary) if summary.space_id == principal.space_id => {}
-                            Ok(_) => {
-                                if !send_control(
-                                    &ctrl_tx,
-                                    ServerMessage::Error {
-                                        session_id: Some(session_id.clone()),
-                                        error: ApiError {
-                                            code: ApiErrorCode::NotFound,
-                                            message: format!("session {session_id} not found"),
-                                        },
-                                    },
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
+                        // Private visibility is fixed at creation, including after reconnect.
+                        match state
+                            .orchestrator
+                            .db()
+                            .visible_session(&session_id, &principal)
+                            .await
+                        {
+                            Ok(_) => {}
                             Err(err) => {
                                 if !send_control(
                                     &ctrl_tx,

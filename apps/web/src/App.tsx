@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bell,
   BellRing,
+  Columns2,
   GitCompare,
   Menu,
   MessageSquare,
@@ -13,14 +14,23 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AutomationConsole } from "./components/AutomationConsole";
+import { useAttentionBadge } from "./components/AttentionInbox";
 import { Composer } from "./components/Composer";
 import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
 import { HubConsole } from "./components/HubConsole";
 import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
+import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
+import { subscribeSessionFeed } from "./components/sessionFeed";
+import { SplitWorkbench } from "./components/SplitWorkbench";
+import { readSplitLayout, saveSplitLayout, sessionPreferenceKey, visibleSplitSessions } from "./components/splitLayout";
 import { sessionDisplayTitle, Sidebar } from "./components/Sidebar";
 import { TeamConsole } from "./components/TeamConsole";
+import { hasJoinInProgress, invitationCode } from "./components/JoinSpace";
+import { SessionSharing, useSessionAccess } from "./components/SessionSharing";
+import { useTeamUpdates } from "./components/teamUpdates";
+import { TeamWorkspace, type WorkspaceEntry } from "./components/TeamWorkspace";
 import { TerminalView } from "./components/TerminalView";
 import { WorktreeDrawer } from "./components/WorktreeDrawer";
 import {
@@ -28,14 +38,10 @@ import {
   sendNativeDesktopNotification,
   updateTrayBadge,
 } from "./desktop/tauriBridge";
-import type { EventSubscription, OpenMirasimClient } from "./protocol/client";
+import type { OpenMirasimClient } from "./protocol/client";
 import { HttpOpenMirasimClient } from "./protocol/httpClient";
 import { MockOpenMirasimClient } from "./protocol/mockClient";
-import {
-  applySessionEvent,
-  createEmptyProjection,
-  type SessionProjection,
-} from "./protocol/reducer";
+import type { SessionProjection } from "./protocol/reducer";
 import {
   isSafeHttpUrl,
   roleCan,
@@ -125,18 +131,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessDescriptor[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
-    () => {
-      try {
-        const params = new URLSearchParams(window.location.search);
-        const fromUrl = params.get("session");
-        if (fromUrl) return fromUrl;
-        return window.localStorage.getItem(ACTIVE_SESSION_KEY);
-      } catch {
-        return null;
-      }
-    }
-  );
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [projection, setProjection] = useState<SessionProjection | null>(null);
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("disconnected");
@@ -148,6 +143,7 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   const [teamConsoleOpen, setTeamConsoleOpen] = useState(false);
+  const [workspaceEntry, setWorkspaceEntry] = useState<WorkspaceEntry | null>(null);
   const [automationConsoleOpen, setAutomationConsoleOpen] = useState(false);
   const [hubConsoleOpen, setHubConsoleOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
@@ -156,27 +152,31 @@ export function App() {
   const [simulatingDrop, setSimulatingDrop] = useState(false);
   const [remoteScreen, setRemoteScreen] = useState<RemoteScreenInfo | null>(null);
   const [pushEnabled, setPushEnabled] = useState<boolean>(readPushPreference);
-  const [stageView, setStageView] = useState<"chat" | "terminal">("chat");
+  const [stageView, setStageView] = useState<"chat" | "terminal" | "split">("chat");
+  const [streamRetry, setStreamRetry] = useState(0);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
+  const [highlightedTurn, setHighlightedTurn] = useState<{ sessionId: string; turnId: string } | null>(null);
+  const [branchTarget, setBranchTarget] = useState<BranchTarget | null>(null);
 
-  const lastSeqRef = useRef(0);
   const liveConnectedRef = useRef(false);
   const bootstrapGenRef = useRef(0);
   const remoteScreenGenRef = useRef(0);
-  const activeSubRef = useRef<EventSubscription | null>(null);
   const canPromptRef = useRef(false);
+  const { revision: teamRevision, reconnecting: teamReconnecting } = useTeamUpdates(client?.team);
+  const { actionable: attentionCount, refresh: refreshAttention } = useAttentionBadge(client?.team, teamRevision);
+  const { access, accessError, reloadAccess } = useSessionAccess(client?.team, selectedSessionId, teamRevision);
 
   const canManageSession = Boolean(
     principal && roleCan(principal.role, "create_session")
   );
   const canPrompt = Boolean(
-    principal && roleCan(principal.role, "prompt_session")
+    principal && roleCan(principal.role, "prompt_session") && (!client?.team || access?.can_control)
   );
   const canResolveApproval = Boolean(
-    principal && roleCan(principal.role, "resolve_approval")
+    principal && roleCan(principal.role, "resolve_approval") && (!client?.team || access?.can_approve)
   );
   const canManageApprovalRules = Boolean(
-    principal && roleCan(principal.role, "manage_approval_rules")
+    principal && roleCan(principal.role, "manage_approval_rules") && (!client?.team || access?.can_approve)
   );
   const canManageWorkspaces = Boolean(
     principal && roleCan(principal.role, "manage_workspaces")
@@ -186,9 +186,36 @@ export function App() {
     canPromptRef.current = canPrompt;
   }, [canPrompt]);
 
-  useEffect(() => {
-    liveConnectedRef.current = connectionState === "connected";
-  }, [connectionState]);
+  const splitKey = client && principal ? sessionPreferenceKey("split", client.serverUrl, principal) : null;
+  const activeKey = client && principal ? sessionPreferenceKey("active", client.serverUrl, principal) : null;
+  const openSingleSession = useCallback((id: string) => {
+    if (splitKey && stageView === "split") saveSplitLayout(splitKey, { ...readSplitLayout(splitKey), open: false });
+    setStageView("chat");
+    setSelectedSessionId(id);
+    setHighlightedApprovalId(null);
+    setHighlightedTurn(null);
+    setBranchTarget(null);
+  }, [splitKey, stageView]);
+
+  const openWorkspaceSession = useCallback(async (id: string, turnId?: string, approvalId?: string) => {
+    if (!client) throw new Error("当前未连接工作区。");
+    const list = await client.listSessions();
+    if (!list.some(session => session.id === id)) throw new Error("此工作会话不可见，或已被移除。");
+    setSessions(list);
+    openSingleSession(id);
+    setWorkspaceEntry(null);
+    setAutomationConsoleOpen(false);
+    if (approvalId) setHighlightedApprovalId(approvalId);
+    else if (turnId) setHighlightedTurn({ sessionId: id, turnId });
+  }, [client, openSingleSession]);
+
+  function enterWorkspace(entry: WorkspaceEntry) {
+    setWorkspaceEntry(entry);
+    setWorktreeOpen(false);
+    setInspectorOpen(false);
+    setBranchTarget(null);
+    if (entry === "attention") refreshAttention();
+  }
 
   useEffect(() => {
     void registerServiceWorker();
@@ -221,7 +248,18 @@ export function App() {
           nextClient.listWorkspaces().catch(() => []),
         ]);
         if (gen !== bootstrapGenRef.current) return false;
+        const linkedId = new URLSearchParams(window.location.search).get("session");
+        let rememberedId: string | null = null;
         try {
+          if (me) {
+            rememberedId = localStorage.getItem(sessionPreferenceKey("active", nextClient.serverUrl, me));
+            const previous = readSavedAuth();
+            if (!rememberedId && previous?.mode === authToPersist.mode && previous.serverUrl === authToPersist.serverUrl
+              && (previous.mode === "mock" || Boolean(previous.token && previous.token === authToPersist.token))) {
+              rememberedId = localStorage.getItem(ACTIVE_SESSION_KEY);
+            }
+            localStorage.removeItem(ACTIVE_SESSION_KEY);
+          }
           // Inside Tauri desktop shell, bearer tokens live exclusively in the OS Keychain;
           // never persist plaintext tokens in WebView `localStorage`.
           const safePersist: SavedAuth = isTauriDesktop()
@@ -237,13 +275,17 @@ export function App() {
         setClient(nextClient);
         setServerInfo(info);
         setPrincipal(me);
+        const hasSessionLink = Boolean(linkedId);
+        const savedSplit = me ? readSplitLayout(sessionPreferenceKey("split", nextClient.serverUrl, me)) : null;
+        const restored = me && savedSplit?.open && !hasSessionLink && !hasJoinInProgress()
+          ? visibleSplitSessions(savedSplit.sessions, sessionList, me.space_id) : [];
+        setStageView(restored.length ? "split" : "chat");
+        setWorkspaceEntry(nextClient.team && me && !hasSessionLink && hasJoinInProgress() ? "room" : null);
         setHarnesses(harnessList);
         setWorkspaces(workspaceList);
         setSessions(sessionList);
-        setSelectedSessionId((prev) => {
-          if (prev && sessionList.some((s) => s.id === prev)) return prev;
-          return sessionList[0]?.id ?? null;
-        });
+        const preferredId = linkedId || restored[0] || rememberedId;
+        setSelectedSessionId(sessionList.find(s => s.id === preferredId)?.id ?? sessionList[0]?.id ?? null);
         return true;
       } catch (err) {
         if (gen === bootstrapGenRef.current) {
@@ -263,6 +305,7 @@ export function App() {
 
   // Auto-restore saved connection on browser reload
   useEffect(() => {
+    if (hasJoinInProgress()) return;
     const saved = readSavedAuth();
     if (!saved) return;
     if (saved.mode === "mock") {
@@ -298,6 +341,7 @@ export function App() {
     try {
       window.localStorage.removeItem(AUTH_STORAGE_KEY);
       window.localStorage.removeItem(ACTIVE_SESSION_KEY);
+      if (activeKey) window.localStorage.removeItem(activeKey);
     } catch {
       // ignore
     }
@@ -310,11 +354,14 @@ export function App() {
     setWorktreeOpen(false);
     setInspectorOpen(false);
     setTeamConsoleOpen(false);
+    setWorkspaceEntry(null);
     setAutomationConsoleOpen(false);
     setHubConsoleOpen(false);
     setNewModalOpen(false);
     setStageView("chat");
     setHighlightedApprovalId(null);
+    setHighlightedTurn(null);
+    setBranchTarget(null);
     setRemoteScreen(null);
     setProjection(null);
     setConnectionState("disconnected");
@@ -322,7 +369,7 @@ export function App() {
     setReconnectCount(0);
     setResyncCount(0);
     setHeadSeq(0);
-  }, []);
+  }, [activeKey]);
 
   const selectedSession = useMemo(
     () => sessions.find((s) => s.id === selectedSessionId) ?? null,
@@ -330,14 +377,25 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!client?.team || !teamRevision) return;
+    let active = true;
+    client.listSessions().then(list => {
+      if (!active) return;
+      setSessions(list);
+      setSelectedSessionId(current => current && list.some(s => s.id === current) ? current : list[0]?.id ?? null);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [client, teamRevision]);
+
+  useEffect(() => {
     try {
-      if (selectedSessionId) {
-        window.localStorage.setItem(ACTIVE_SESSION_KEY, selectedSessionId);
+      if (activeKey && selectedSessionId) {
+        window.localStorage.setItem(activeKey, selectedSessionId);
       }
     } catch {
       // ignore
     }
-  }, [selectedSessionId]);
+  }, [activeKey, selectedSessionId]);
 
   // Handle PWA notification click actions via Service Worker postMessage or safe URL deep-link.
   // Never auto-resolve approvals from URL query parameters (prevents CSRF / clickjacking);
@@ -346,10 +404,10 @@ export function App() {
     if (!client) return;
     const unsubscribe = subscribeServiceWorkerActions({
       onFocusSession: (sid) => {
-        if (sid) setSelectedSessionId(sid);
+        if (sid) { setWorkspaceEntry(null); openSingleSession(sid); }
       },
       onApprovalAction: ({ approvalId, sessionId, optionId }) => {
-        if (sessionId) setSelectedSessionId(sessionId);
+        if (sessionId) { setWorkspaceEntry(null); openSingleSession(sessionId); }
         if (!canResolveApproval) {
           setHighlightedApprovalId(approvalId);
           return;
@@ -394,7 +452,7 @@ export function App() {
     }
 
     return unsubscribe;
-  }, [client, canResolveApproval]);
+  }, [client, canResolveApproval, openSingleSession]);
 
   // Fetch remote-screen takeover metadata only for members permitted to control sessions.
   const refreshRemoteScreen = useCallback(
@@ -443,42 +501,13 @@ export function App() {
 
     const initialStatus =
       sessions.find((s) => s.id === selectedSessionId)?.status ?? "idle";
-    lastSeqRef.current = 0;
-    setProjection(createEmptyProjection(selectedSessionId, initialStatus));
+    liveConnectedRef.current = false;
     setReconnectCount(0);
     setResyncCount(0);
     setHeadSeq(0);
     setStreamError(null);
 
     const handleEvent = (record: SessionEvent) => {
-      if (record.session_id !== selectedSessionId) return;
-
-      const curLast = lastSeqRef.current;
-      const isDuplicate = record.seq <= curLast;
-      const isGap = curLast > 0 && record.seq > curLast + 1;
-
-      if (!isDuplicate && !isGap) {
-        // Update cursor synchronously (outside React 19 deferred state updater) so
-        // `getLastSeq()` immediately reflects applied contiguous events.
-        lastSeqRef.current = record.seq;
-      }
-
-      setProjection((prev) => {
-        const base =
-          prev && prev.sessionId === selectedSessionId
-            ? prev
-            : createEmptyProjection(selectedSessionId);
-        return applySessionEvent(base, record);
-      });
-
-      if (isGap) {
-        activeSubRef.current?.resync?.();
-        return;
-      }
-      if (isDuplicate) {
-        return;
-      }
-
       setHeadSeq((prev) => Math.max(prev, record.seq));
 
       if (
@@ -515,13 +544,14 @@ export function App() {
       );
     };
 
-    const sub = client.subscribeSession(
-      selectedSessionId,
-      () => lastSeqRef.current,
+    return subscribeSessionFeed(
+      client, selectedSessionId, initialStatus,
       {
-        onEvent: handleEvent,
+        onProjection: setProjection,
+        onAcceptedEvent: handleEvent,
         onHeadSeq: (seq) => setHeadSeq((prev) => Math.max(prev, seq)),
         onStateChange: (state, err) => {
+          liveConnectedRef.current = state === "connected";
           setConnectionState(state);
           if (err !== undefined) {
             setStreamError(err);
@@ -534,21 +564,13 @@ export function App() {
           setResyncCount((c) => c + 1);
         },
         onResetCursor: () => {
-          lastSeqRef.current = 0;
           setHeadSeq(0);
-          setProjection(createEmptyProjection(selectedSessionId, initialStatus));
         },
       }
     );
-    activeSubRef.current = sub;
-
-    return () => {
-      activeSubRef.current = null;
-      sub.close();
-    };
-    // Re-subscribe only when client or selectedSessionId changes
+    // Summary updates for incoming events must not recreate the subscription.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, selectedSessionId]);
+  }, [client, selectedSessionId, streamRetry]);
 
   const handleRegisterWorkspace = useCallback(
     async (name: string, repoPath: string): Promise<WorkspaceSummary> => {
@@ -571,9 +593,11 @@ export function App() {
       setCreatingSession(true);
       setStreamError(null);
       try {
-        const created = await client.createSession(req);
+        const created = client.team ? await client.team.createSession({ ...req, shared: false }) : await client.createSession(req);
+        setWorkspaceEntry(null);
         setSessions((prev) => [created, ...prev]);
-        setSelectedSessionId(created.id);
+        if (stageView === "split") openSingleSession(created.id);
+        else setSelectedSessionId(created.id);
         return true;
       } catch (err) {
         setStreamError(err instanceof Error ? err.message : "创建会话失败");
@@ -582,7 +606,7 @@ export function App() {
         setCreatingSession(false);
       }
     },
-    [client]
+    [client, openSingleSession, stageView]
   );
 
   const handleSendPrompt = useCallback(
@@ -671,11 +695,12 @@ export function App() {
       if (!client) return;
       try {
         await client.resolveApproval(approvalId, decision);
+        refreshAttention();
       } catch (err) {
         setStreamError(err instanceof Error ? err.message : "提交审批失败");
       }
     },
-    [client]
+    [client, refreshAttention]
   );
 
   const handleTogglePush = useCallback(async () => {
@@ -723,7 +748,7 @@ export function App() {
   if (!client || !serverInfo) {
     const saved = readSavedAuth();
     const defaultUrl =
-      saved?.mode === "http" && saved.serverUrl
+      !invitationCode() && saved?.mode === "http" && saved.serverUrl
         ? saved.serverUrl
         : window.location.port === "5173"
           ? "http://127.0.0.1:4939"
@@ -751,6 +776,14 @@ export function App() {
 
   return (
     <div className="workbench">
+      {workspaceEntry && client.team && principal ? <TeamWorkspace
+        api={client.team} client={client} principal={principal} harnesses={harnesses}
+        workspaces={workspaces} sessions={sessions} revision={teamRevision} reconnecting={teamReconnecting}
+        theme={theme} spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry}
+        onWorkbench={() => setWorkspaceEntry(null)} onSession={openWorkspaceSession}
+        attentionCount={attentionCount} onAttentionChange={refreshAttention}
+        onSecurity={() => setTeamConsoleOpen(true)} onDisconnect={handleDisconnect} onToggleTheme={toggleTheme}
+      /> : <>
       <Sidebar
         serverInfo={serverInfo}
         serverUrl={client.serverUrl}
@@ -760,9 +793,12 @@ export function App() {
         selectedSessionId={selectedSessionId}
         theme={theme}
         mobileOpen={mobileSidebarOpen}
-        onSelectSession={setSelectedSessionId}
+        onSelectSession={stageView === "split" ? openSingleSession : setSelectedSessionId}
         onNewSession={() => setNewModalOpen(true)}
         onOpenTeamConsole={() => setTeamConsoleOpen(true)}
+        onOpenWorkspace={client.team && principal ? () => enterWorkspace("room") : undefined}
+        onOpenAttention={client.team && principal ? () => enterWorkspace("attention") : undefined}
+        attentionCount={attentionCount}
         onOpenAutomationConsole={() => setAutomationConsoleOpen(true)}
         onOpenHubConsole={() => setHubConsoleOpen(true)}
         onToggleTheme={toggleTheme}
@@ -771,6 +807,18 @@ export function App() {
       />
 
       <main className="stage">
+        {stageView === "split" && selectedSession && principal && splitKey ? (
+          <SplitWorkbench key={splitKey} storageKey={splitKey} client={client} principal={principal}
+            sessions={sessions} pinned={selectedSession} revision={teamRevision}
+            primaryFeed={{
+              projection: projection?.sessionId === selectedSession.id ? projection : null,
+              connection: projection?.sessionId === selectedSession.id ? connectionState : "connecting",
+              error: streamError, retry: () => setStreamRetry(n => n + 1),
+              canRead: !client.team || Boolean(access), canPrompt, canApprove: canResolveApproval,
+              accessError, retryAccess: reloadAccess,
+            }}
+            onFocus={openSingleSession} onOpenSidebar={() => setMobileSidebarOpen(true)} />
+        ) : <>
         <header className="stage-header">
           <div className="stage-header-left">
             <button
@@ -823,6 +871,14 @@ export function App() {
                   <MessageSquare size={12} />
                   <span>对话流</span>
                 </button>
+                {principal && <button
+                  type="button" role="tab" id="view-mode-split" aria-selected={false}
+                  className="view-switch-btn" onClick={() => {
+                    setInspectorOpen(false); setWorktreeOpen(false); setStageView("split");
+                  }}
+                >
+                  <Columns2 size={13} /><span>分屏</span>
+                </button>}
                 <button
                   type="button"
                   role="tab"
@@ -865,7 +921,7 @@ export function App() {
               </span>
             )}
 
-            {selectedSession && activeStatus === "failed" && canManageSession && (
+            {selectedSession && activeStatus === "failed" && canPrompt && (
               <button
                 type="button"
                 id="resume-session-btn"
@@ -876,7 +932,7 @@ export function App() {
               </button>
             )}
 
-            {selectedSession && activeStatus !== "closed" && canManageSession && (
+            {selectedSession && activeStatus !== "closed" && canPrompt && (
               <button
                 type="button"
                 id="close-session-btn"
@@ -954,6 +1010,14 @@ export function App() {
           </div>
         </header>
 
+        {client.team && selectedSession && <>
+          <SessionSharing key={"sharing-" + selectedSession.id} client={client} api={client.team}
+            session={selectedSession.id} access={access} error={accessError} principal={principal} refresh={reloadAccess} />
+          <SessionBranches key={"branches-" + selectedSession.id} api={client.team} session={selectedSession} harnesses={harnesses}
+            target={branchTarget?.sessionId === selectedSession.id ? branchTarget : null}
+            onDismiss={() => setBranchTarget(null)} onSession={openWorkspaceSession} />
+        </>}
+
         {streamError && (
           <div style={{ padding: "10px 20px 0" }}>
             <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
@@ -966,6 +1030,7 @@ export function App() {
         {selectedSession ? (
           stageView === "terminal" ? (
             <TerminalView
+              key={selectedSession.id + String(canPrompt)}
               sessionId={selectedSession.id}
               client={client}
               theme={theme}
@@ -978,6 +1043,10 @@ export function App() {
                 items={projection?.items ?? []}
                 canResolveApproval={canResolveApproval}
                 highlightedApprovalId={highlightedApprovalId}
+                highlightedTurnId={highlightedTurn?.sessionId === selectedSession.id ? highlightedTurn.turnId : null}
+                onBranch={client.team && canManageSession && canPrompt
+                  ? (turnId, mode) => setBranchTarget({ sessionId: selectedSession.id, turnId, mode })
+                  : undefined}
                 onResolveApproval={handleResolveApproval}
               />
               {canPrompt ? (
@@ -998,8 +1067,8 @@ export function App() {
               ) : (
                 <div className="composer-wrap">
                   <div className="viewer-composer-banner" id="viewer-composer-banner">
-                    当前角色为 <strong>Viewer（只读观察者）</strong>
-                    ：可实时同步查看会话流式输出、文件树与 Git Diff，无法发送指令或操作审批。
+                    {principal?.role === "viewer" ? <><strong>Viewer（只读观察者）</strong> 可以查看会话输出、文件树与 Git Diff。</>
+                      : access ? "当前为只读模式。打开上方会话权限可查看操作范围。" : accessError || "正在读取会话权限…"}
                   </div>
                 </div>
               )}
@@ -1024,7 +1093,9 @@ export function App() {
             )}
           </div>
         )}
+        </>}
       </main>
+      </>}
 
       <WorktreeDrawer
         open={worktreeOpen}
@@ -1063,6 +1134,7 @@ export function App() {
 
       <TeamConsole
         open={teamConsoleOpen}
+        revision={teamRevision}
         client={client}
         principal={principal}
         onClose={() => setTeamConsoleOpen(false)}
@@ -1075,7 +1147,10 @@ export function App() {
         client={client}
         principal={principal}
         sessions={sessions}
+        harnesses={harnesses}
+        workspaces={workspaces}
         activeSessionId={selectedSessionId}
+        onSession={openWorkspaceSession}
         onClose={() => setAutomationConsoleOpen(false)}
         onRefreshSessions={async () => {
           const list = await client.listSessions();

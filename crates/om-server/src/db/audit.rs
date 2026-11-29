@@ -95,19 +95,37 @@ impl Db {
         target: Option<String>,
         limit: u32,
     ) -> CoreResult<Vec<AuditEntry>> {
+        self.list_visible_audit(space_id, target, limit, None).await
+    }
+
+    pub(crate) async fn list_visible_audit(
+        &self,
+        space_id: &SpaceId,
+        target: Option<String>,
+        limit: u32,
+        member: Option<MemberId>,
+    ) -> CoreResult<Vec<AuditEntry>> {
         let space_id = space_id.clone();
         self.read(move |conn| {
             // Two statements so each can use its own index.
-            let sql = if target.is_some() {
-                "SELECT id, ts, actor, action, target, detail FROM audit_logs
-                 WHERE space_id = ?1 AND target = ?2 ORDER BY id DESC LIMIT ?3"
+            let target_filter = if target.is_some() {
+                "target = ?2"
             } else {
-                "SELECT id, ts, actor, action, target, detail FROM audit_logs
-                 WHERE space_id = ?1 AND ?2 IS NULL ORDER BY id DESC LIMIT ?3"
+                "?2 IS NULL"
             };
-            let mut stmt = conn.prepare(sql).map_err(storage)?;
+            let sql = format!(
+                "SELECT id, ts, actor, action, target, detail FROM audit_logs
+                 WHERE space_id = ?1 AND {target_filter} AND NOT EXISTS (
+                     SELECT 1 FROM session_access a WHERE a.private = 1 AND a.owner_id <> ?4
+                     AND a.session_id IN (audit_logs.target,
+                        CASE WHEN json_valid(audit_logs.detail) THEN json_extract(audit_logs.detail, '$.session_id') END,
+                        CASE WHEN json_valid(audit_logs.detail) THEN json_extract(audit_logs.detail, '$.from_session') END,
+                        CASE WHEN json_valid(audit_logs.detail) THEN json_extract(audit_logs.detail, '$.to_session') END))
+                 ORDER BY id DESC LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(storage)?;
             let rows = stmt
-                .query_map(params![space_id.as_str(), target, limit], |r| {
+                .query_map(params![space_id.as_str(), target, limit, member.as_ref().map(MemberId::as_str)], |r| {
                     let detail: Option<String> = r.get(5)?;
                     Ok(AuditEntry {
                         id: r.get(0)?,

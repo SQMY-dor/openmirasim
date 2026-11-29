@@ -16,4 +16,5 @@ pub mod pty;
 pub mod sandbox;
 pub mod scheduler;
 pub mod stream;
+mod team;
 pub mod workspace;

@@ -20,21 +20,31 @@
 //! - [`dispatch`]: one session handing a prompt to another (W4-1).
 //! - [`error`]: shared error type.
 
+pub mod agent_shares;
 pub mod api;
 pub mod approval;
+pub mod artifacts;
+pub mod attention;
 pub mod auth;
 pub mod content;
+pub mod credits;
 pub mod dispatch;
 pub mod error;
 pub mod event;
 pub mod goal;
 pub mod harness;
 pub mod ids;
+pub mod issues;
 pub mod proxy;
 pub mod queue;
 pub mod sandbox;
 pub mod schedule;
 pub mod session;
+pub mod session_branches;
+pub mod session_sharing;
+pub mod team;
+pub mod team_invites;
+pub mod usage_dashboard;
 pub mod workspace;
 
 pub use error::{CoreError, CoreResult};

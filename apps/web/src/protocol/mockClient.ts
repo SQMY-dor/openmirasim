@@ -3,6 +3,7 @@ import type {
   EventSubscriptionHandlers,
   OpenMirasimClient,
 } from "./client";
+import { nextScheduleAt } from "./scheduleTime";
 import {
   KNOWN_HARNESSES,
   type ApprovalDecision,
@@ -58,6 +59,7 @@ import {
   type WorktreeDiff,
   type WorktreeEntry,
   type WorktreeFileContent,
+  type WorktreeInfo,
 } from "./types";
 
 const STORAGE_KEY = "openmirasim.mock.store.v2";
@@ -634,6 +636,20 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
     };
   }
 
+  async getWorktree(sessionId: SessionId): Promise<WorktreeInfo> {
+    const session = this.store.sessions.find(s => s.id === sessionId);
+    if (!session) throw new Error("找不到此演示会话");
+    const workspace = session.config.workspace_id;
+    return {
+      session_id: session.id,
+      workspace_id: workspace,
+      path: session.config.cwd,
+      branch: workspace ? `om/${session.id}` : undefined,
+      base_commit: workspace ? "2a5344100000" : undefined,
+      created_at: session.created_at,
+    };
+  }
+
   async getWorktreeDiff(_sessionId: SessionId): Promise<WorktreeDiff> {
     return {
       base_commit: "2a5344100000",
@@ -1054,6 +1070,8 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
 
   private mockSchedules: Schedule[] = [];
   private mockScheduleRuns = new Map<string, ScheduleRun[]>();
+  private mockScheduleTimers = new Map<string, number>();
+  private startingSchedules = new Map<string, number>();
   private mockGoals = new Map<string, Goal[]>();
   private mockDispatches: Dispatch[] = [];
   private mockMcpServers: McpServerRecord[] = [
@@ -1093,65 +1111,177 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
   ];
 
   async listSchedules(): Promise<Schedule[]> {
-    return [...this.mockSchedules];
+    return this.mockSchedules.map(s => ({...s})).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async createSchedule(req: NewSchedule): Promise<Schedule> {
-    const now = nowMs();
+    return this.saveSchedule(req);
+  }
+
+  async updateSchedule(scheduleId: ScheduleId, req: NewSchedule): Promise<Schedule> {
+    return this.saveSchedule(req, this.scheduleById(scheduleId));
+  }
+
+  private scheduleById(id: ScheduleId): Schedule {
+    const schedule = this.mockSchedules.find(s => s.id === id);
+    if (!schedule) throw new Error("找不到定时任务");
+    return schedule;
+  }
+
+  private saveSchedule(req: NewSchedule, old?: Schedule): Schedule {
+    const now = nowMs(), name = req.name.trim();
+    if (!name || this.mockSchedules.some(s => s.id !== old?.id && s.name === name)) throw new Error("任务名称为空或已存在");
+    const next = nextScheduleAt(req.spec, now);
+    if (!Number.isFinite(next)) throw new Error("计划没有将来的触发时间");
     const s: Schedule = {
-      id: makeId("sched"),
+      id: old?.id ?? makeId("sched"),
       space_id: "space_default",
-      name: req.name,
+      name,
       spec: req.spec,
       target: req.target,
       created_by: "member_dev",
       enabled: req.enabled ?? true,
       missed: req.missed ?? "run_once",
-      overlap: req.overlap ?? "allow",
-      next_run_at: now + 3600_000,
-      created_at: now,
+      overlap: req.overlap ?? "skip",
+      next_run_at: req.enabled === false ? undefined : next,
+      last_run_at: old?.last_run_at,
+      created_at: old?.created_at ?? now,
       updated_at: now,
     };
-    this.mockSchedules.unshift(s);
-    return s;
+    this.mockSchedules = [s, ...this.mockSchedules.filter(row => row.id !== s.id)];
+    this.armSchedule(s);
+    return {...s};
   }
 
-  async setScheduleEnabled(
-    scheduleId: ScheduleId,
-    enabled: boolean
-  ): Promise<Schedule> {
-    const found = this.mockSchedules.find((s) => s.id === scheduleId);
-    if (!found) throw new Error("schedule not found");
-    found.enabled = enabled;
-    found.updated_at = nowMs();
-    return { ...found };
+  async setScheduleEnabled(scheduleId: ScheduleId, enabled: boolean): Promise<Schedule> {
+    const s = this.scheduleById(scheduleId);
+    if (s.enabled !== enabled) {
+      s.enabled = enabled;
+      s.updated_at = nowMs();
+      s.next_run_at = enabled ? nextScheduleAt(s.spec, s.updated_at) : undefined;
+      this.armSchedule(s);
+    }
+    return {...s};
+  }
+
+  private armSchedule(s: Schedule): void {
+    window.clearTimeout(this.mockScheduleTimers.get(s.id));
+    this.mockScheduleTimers.delete(s.id);
+    const at = s.next_run_at;
+    if (!s.enabled || at === undefined) return;
+    const timer = window.setTimeout(() => {
+      if (nowMs() < at) { this.armSchedule(s); return; }
+      s.next_run_at = nextScheduleAt(s.spec, nowMs());
+      this.armSchedule(s);
+      void this.fireSchedule(s, at, false);
+    }, Math.min(2_147_483_647, Math.max(0, at - nowMs())));
+    this.mockScheduleTimers.set(s.id, timer);
   }
 
   async triggerSchedule(scheduleId: ScheduleId): Promise<ScheduleRun> {
-    const now = nowMs();
-    const run: ScheduleRun = {
-      id: makeId("srun"),
-      schedule_id: scheduleId,
-      scheduled_for: now,
-      fired_at: now,
-      outcome: {
-        outcome: "delivered",
-        session_id: this.store.sessions[0]?.id ?? "sess_mock",
-        submit: { outcome: "started", turn_id: makeId("turn") },
-      },
-      manual: true,
-    };
-    const arr = this.mockScheduleRuns.get(scheduleId) ?? [];
-    arr.unshift(run);
-    this.mockScheduleRuns.set(scheduleId, arr);
+    return this.fireSchedule(this.scheduleById(scheduleId), nowMs(), true);
+  }
+
+  private async fireSchedule(s: Schedule, slot: number, manual: boolean): Promise<ScheduleRun> {
+    const target = s.target;
+    const prior = this.mockScheduleRuns.get(s.id) ?? [];
+    const active = prior.some(r => r.outcome.outcome === "session_started" && this.activeRuns.has(r.outcome.session_id));
+    const starting = this.startingSchedules.get(s.id) ?? 0;
+    let sessionId: string | undefined;
+    let outcome: ScheduleRun["outcome"];
+    if (!manual && s.missed === "skip" && nowMs() - slot > 60_000) {
+      outcome = {outcome: "skipped", reason: "missed"};
+    } else if (target.kind === "new_session" && s.overlap === "skip" && (active || starting > 0)) {
+      outcome = {outcome: "skipped", reason: "previous_run_active"};
+    } else {
+      if (target.kind === "new_session") this.startingSchedules.set(s.id, starting + 1);
+      try {
+        sessionId = target.kind === "session" ? target.session_id : (await this.createSession({
+          config: {...target.config, title: target.config.title ?? s.name},
+        })).id;
+        const text = target.prompt.content.map(b => b.type === "text" ? b.text : b.uri).join("\n");
+        const session = this.store.sessions.find(item => item.id === sessionId);
+        if (!session || session.status === "failed" || session.status === "closed") throw new Error("目标会话不可用");
+        let submit: SubmitOutcome;
+        if (session.status === "idle") {
+          const sent = await this.submitPrompt(session.id, text);
+          submit = "outcome" in sent ? sent : {outcome: "started", turn_id: sent.turn_id};
+        } else {
+          const queuedId = makeId("queued");
+          const pending = this.store.eventsBySession[session.id] ?? [];
+          const position = pending.filter(ev => ev.payload.type === "prompt_queued").length - pending.filter(ev => ev.payload.type === "queue_item_removed").length;
+          this.appendEvent(session.id, {type: "prompt_queued", queued: {id: queuedId, mode: "queue", prompt: target.prompt, created_at: nowMs(), member_id: "member_dev"}, position: Math.max(0, position)});
+          this.waitForScheduleQueue(session.id, queuedId, text);
+          submit = {outcome: "queued", queued_id: queuedId, position: Math.max(0, position)};
+        }
+        outcome = {outcome: target.kind === "session" ? "delivered" : "session_started", session_id: sessionId, submit};
+      } catch (error) {
+        outcome = {outcome: "failed", session_id: sessionId, error: error instanceof Error ? error.message : "运行失败"};
+      } finally {
+        if (target.kind === "new_session") {
+          const count = this.startingSchedules.get(s.id) ?? 1;
+          if (count === 1) this.startingSchedules.delete(s.id);
+          else this.startingSchedules.set(s.id, count - 1);
+        }
+      }
+    }
+    const run: ScheduleRun = {id: makeId("srun"), schedule_id: s.id, scheduled_for: slot, fired_at: nowMs(), manual, outcome};
+    const saved = this.mockSchedules.find(row => row.id === s.id);
+    if (saved) {
+      saved.last_run_at = run.fired_at;
+      this.mockScheduleRuns.set(s.id, [run, ...(this.mockScheduleRuns.get(s.id) ?? [])]);
+    }
+    run.execution = this.scheduleExecution(outcome);
     return run;
   }
 
-  async listScheduleRuns(scheduleId: ScheduleId): Promise<ScheduleRun[]> {
-    return [...(this.mockScheduleRuns.get(scheduleId) ?? [])];
+  private waitForScheduleQueue(sessionId: string, queuedId: string, text: string) {
+    const cursor = this.store.sessions.find(s => s.id === sessionId)?.head_seq ?? 0;
+    const subscription = this.subscribeSession(sessionId, () => cursor, {
+      onStateChange: () => {},
+      onEvent: ev => {
+        if (ev.payload.type === "queue_item_removed" && ev.payload.queued_id === queuedId) { subscription.close(); return; }
+        if (ev.payload.type !== "status_changed") return;
+        if (ev.payload.to === "failed" || ev.payload.to === "closed") {
+          this.appendEvent(sessionId, {type: "queue_item_removed", queued_id: queuedId, reason: {reason: "dropped"}});
+        } else if (ev.payload.to === "idle") queueMicrotask(async () => {
+          if (this.store.sessions.find(row => row.id === sessionId)?.status !== "idle") return;
+          if (this.store.eventsBySession[sessionId].some(e => e.payload.type === "queue_item_removed" && e.payload.queued_id === queuedId)) return;
+          subscription.close();
+          const sent = await this.submitPrompt(sessionId, text);
+          if ("turn_id" in sent) this.appendEvent(sessionId, {type: "queue_item_removed", queued_id: queuedId, reason: {reason: "started", turn_id: sent.turn_id}});
+        });
+      },
+    });
+  }
+
+  private scheduleExecution(outcome: ScheduleRun["outcome"]): ScheduleRun["execution"] {
+    if (outcome.outcome === "failed" || outcome.outcome === "skipped") return undefined;
+    const events = this.store.eventsBySession[outcome.session_id] ?? [];
+    const submit = outcome.submit;
+    let turn: string;
+    if ("turn_id" in submit) turn = submit.turn_id;
+    else {
+      const removed = events.find(e => e.payload.type === "queue_item_removed" && e.payload.queued_id === submit.queued_id);
+      if (removed?.payload.type !== "queue_item_removed") return {state: "queued"};
+      if (removed.payload.reason.reason !== "started") return {state: "queue_ended", reason: removed.payload.reason, finished_at: removed.ts};
+      turn = removed.payload.reason.turn_id;
+    }
+    const end = events.find(e => e.payload.type === "turn_ended" && e.payload.turn_id === turn);
+    if (end?.payload.type === "turn_ended") return {state: "finished", turn_id: turn, stop_reason: end.payload.stop_reason, finished_at: end.ts, error: end.payload.error};
+    const current = this.store.sessions.find(s => s.id === outcome.session_id)?.status;
+    return current === "waiting_approval" || current === "running" ? {state: current, turn_id: turn} : {state: "unknown"};
+  }
+
+  async listScheduleRuns(scheduleId: ScheduleId, limit = 20): Promise<ScheduleRun[]> {
+    this.scheduleById(scheduleId);
+    return (this.mockScheduleRuns.get(scheduleId) ?? []).slice(0, limit).map(run => ({...run, execution: this.scheduleExecution(run.outcome)}));
   }
 
   async deleteSchedule(scheduleId: ScheduleId): Promise<void> {
+    window.clearTimeout(this.mockScheduleTimers.get(scheduleId));
+    this.mockScheduleTimers.delete(scheduleId);
+    this.mockScheduleRuns.delete(scheduleId);
     this.mockSchedules = this.mockSchedules.filter((s) => s.id !== scheduleId);
   }
 

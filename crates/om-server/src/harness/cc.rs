@@ -98,12 +98,24 @@ pub async fn probe_cc(binary: &str) -> CliProbe {
 
 #[async_trait]
 impl Harness for ClaudeCodeHarness {
+    fn has_private_provider_env(&self) -> bool {
+        self.adapter
+            .cfg
+            .env
+            .iter()
+            .any(|(name, value)| super::probe::private_provider_setting(name, value))
+    }
+
     fn id(&self) -> &str {
         self.adapter.id()
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
         self.adapter.capabilities()
+    }
+
+    fn supports_model_override(&self) -> bool {
+        true
     }
 
     async fn start(&self, ctx: StartContext) -> CoreResult<StartedSession> {
