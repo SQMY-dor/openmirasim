@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
+use futures::StreamExt;
 use om_core::api::ListEventsResponse;
 use om_core::auth::{IssuedToken, MemberRecord};
 use om_core::event::EventPayload;
@@ -478,7 +479,8 @@ async fn quick_file_transfer_upload_sha256_xss_guard_drop_and_delete() {
     assert_eq!(viewer_resp.status(), StatusCode::FORBIDDEN);
 
     // Upload safe PNG bytes with percent-encoded UTF-8 filename.
-    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body-12345".to_vec();
+    let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_bytes.resize(256 * 1024, 0xA5);
     let expected_sha = hex_lower(&Sha256::digest(&png_bytes));
     let upload_req = Request::builder()
         .method("POST")
@@ -534,8 +536,23 @@ async fn quick_file_transfer_upload_sha256_xss_guard_drop_and_delete() {
 
     // Safe PNG inline preview serves image/png + inline disposition and increments download_count.
     let png_dl = format!("/api/v1/team/files/{png_id}/download?inline=1");
-    let (status, headers, downloaded) = fx.raw(&viewer, "GET", &png_dl, Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
+    let download = Request::get(&png_dl)
+        .header(header::AUTHORIZATION, format!("Bearer {viewer}"))
+        .body(Body::empty())
+        .unwrap();
+    let (response, body) = fx.app.clone().oneshot(download).await.unwrap().into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    let headers = response.headers;
+    assert_eq!(headers[header::CONTENT_LENGTH], png_bytes.len().to_string());
+    let mut chunks = body.into_data_stream();
+    let mut downloaded = chunks.next().await.unwrap().unwrap().to_vec();
+    assert!(
+        downloaded.len() < png_bytes.len(),
+        "download was buffered in full"
+    );
+    while let Some(chunk) = chunks.next().await {
+        downloaded.extend_from_slice(&chunk.unwrap());
+    }
     assert_eq!(downloaded, png_bytes);
     assert_eq!(
         headers

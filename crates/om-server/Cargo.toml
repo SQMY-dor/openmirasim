@@ -2,7 +2,8 @@
 name = "om-server"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The SQLite driver in Cargo.lock requires Rust 1.89.
+rust-version = "1.89"
 license.workspace = true
 description = "Linux bare-metal central server for OpenMirasim"
 
@@ -40,7 +41,10 @@ reqwest.workspace = true
 libc.workspace = true
 bytes.workspace = true
 regex = "1"
-tokio.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -48,6 +52,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 om-gui-bridge = { path = "../om-gui-bridge" }
-tempfile.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true

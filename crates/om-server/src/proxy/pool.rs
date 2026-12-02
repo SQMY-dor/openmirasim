@@ -27,7 +27,7 @@
 use super::crypto::CredentialCipher;
 use super::failover::{self, Failure, Strikes};
 use crate::db::{
-    AccountChange, Authorize, Db, PoolSnapshot, StoredAccountState, StoredPoolAccount,
+    AccountChange, Authorize, Db, ImportPool, PoolSnapshot, StoredAccountState, StoredPoolAccount,
 };
 use axum::http::HeaderMap;
 use base64::Engine as _;
@@ -1262,6 +1262,17 @@ impl PoolRouter {
         req: CreatePoolRequest,
         auth: Authorize,
     ) -> CoreResult<SubscriptionPoolDetail> {
+        let pool = self.prepare_pool(space, req)?;
+        let created = self.db.create_pool(pool, auth).await?;
+        self.reload_space(space).await?;
+        self.detail(space, &created.id)
+    }
+
+    pub(crate) fn prepare_pool(
+        &self,
+        space: &SpaceId,
+        req: CreatePoolRequest,
+    ) -> CoreResult<SubscriptionPool> {
         if !self.provider_kinds.contains_key(&req.provider) {
             return Err(CoreError::InvalidInput(format!(
                 "unknown provider `{}`",
@@ -1275,7 +1286,7 @@ impl PoolRouter {
             )));
         }
         let now = now_ms();
-        let pool = SubscriptionPool {
+        Ok(SubscriptionPool {
             id: PoolId::new(),
             space_id: space.clone(),
             name: req.name.trim().to_owned(),
@@ -1292,10 +1303,7 @@ impl PoolRouter {
             enabled: true,
             created_at: now,
             updated_at: now,
-        };
-        let created = self.db.create_pool(pool, auth).await?;
-        self.reload_space(space).await?;
-        self.detail(space, &created.id)
+        })
     }
 
     pub async fn update_pool(
@@ -1357,6 +1365,43 @@ impl PoolRouter {
         req: AddPoolAccountRequest,
         auth: Authorize,
     ) -> CoreResult<SubscriptionPoolDetail> {
+        let priority = req.priority;
+        let account = self.prepare_account(pool_id, req)?;
+        self.db.add_pool_account(account, priority, auth).await?;
+        let pool = self.db.get_pool(pool_id).await?;
+        self.reload_space(&pool.space_id).await?;
+        self.detail(&pool.space_id, pool_id)
+    }
+
+    pub(crate) async fn import_accounts(
+        &self,
+        space: &SpaceId,
+        target: ImportPool,
+        requests: Vec<AddPoolAccountRequest>,
+        auth: Authorize,
+    ) -> CoreResult<(SubscriptionPoolDetail, bool, Vec<PoolAccountId>)> {
+        let pool_id = match &target {
+            ImportPool::Existing(id) => id,
+            ImportPool::DefaultOrNew(pool) => &pool.id,
+        };
+        let accounts = requests
+            .into_iter()
+            .map(|req| self.prepare_account(pool_id, req))
+            .collect::<CoreResult<Vec<_>>>()?;
+        let ids = accounts.iter().map(|a| a.summary.id.clone()).collect();
+        let (pool_id, created) = self
+            .db
+            .import_pool_accounts(space, target, accounts, auth)
+            .await?;
+        self.reload_space(space).await?;
+        Ok((self.detail(space, &pool_id)?, created, ids))
+    }
+
+    fn prepare_account(
+        &self,
+        pool_id: &PoolId,
+        req: AddPoolAccountRequest,
+    ) -> CoreResult<StoredPoolAccount> {
         validate_api_key(&req.api_key)?;
         let max_concurrency = req.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY);
         validate_concurrency(max_concurrency)?;
@@ -1448,7 +1493,7 @@ impl PoolRouter {
             expires_at,
             account_id,
         };
-        let account = StoredPoolAccount {
+        Ok(StoredPoolAccount {
             secret_ciphertext: self.seal_payload(&id, &payload)?,
             summary: PoolAccountSummary {
                 id,
@@ -1464,13 +1509,7 @@ impl PoolRouter {
                 created_at: now,
                 updated_at: now,
             },
-        };
-        self.db
-            .add_pool_account(account, req.priority, auth)
-            .await?;
-        let pool = self.db.get_pool(pool_id).await?;
-        self.reload_space(&pool.space_id).await?;
-        self.detail(&pool.space_id, pool_id)
+        })
     }
 
     /// Changes an account. Updating secrets/auth also clears any prior failure state.

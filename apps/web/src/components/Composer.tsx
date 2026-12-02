@@ -14,8 +14,10 @@ import {
 } from "lucide-react";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -26,8 +28,10 @@ import {
   type SessionStatus,
   type SubmitMode,
 } from "../protocol/types";
+import type { SessionDraft } from "./sessionDraft";
 
 interface ComposerProps {
+  draft: SessionDraft;
   idPrefix?: string;
   textareaLabel?: string;
   sessionTitle?: string;
@@ -54,6 +58,7 @@ const MODE_LABELS: { id: SubmitMode; label: string; title: string }[] = [
 ];
 
 export function Composer({
+  draft,
   idPrefix = "",
   textareaLabel,
   sessionTitle,
@@ -72,11 +77,9 @@ export function Composer({
   onOpenAutomation,
   onOpenInspector,
 }: ComposerProps) {
-  const [text, setText] = useState("");
+  const { text, sending } = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   const [mode, setMode] = useState<SubmitMode>("queue");
-  const [sending, setSending] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
-  const sendingRef = useRef(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -150,31 +153,17 @@ export function Composer({
     }
   }, [isActive, mode]);
 
-  const adjustHeight = () => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(180, Math.max(38, el.scrollHeight))}px`;
-  };
+    el.style.height = text ? `${Math.min(180, Math.max(38, el.scrollHeight))}px` : "";
+  }, [text]);
 
   const submit = async () => {
-    const trimmed = text.trim();
-    if (!trimmed || sendingRef.current || cannotSend) return;
-    sendingRef.current = true;
-    setSending(true);
+    if (cannotSend) return;
     setPlusOpen(false);
-    try {
-      const ok = await onSend(trimmed, useQueueMode ? mode : undefined);
-      if (ok) {
-        setText("");
-        if (textareaRef.current) {
-          textareaRef.current.style.height = "";
-        }
-      }
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
+    await draft.send(message => onSend(message, useQueueMode ? mode : undefined));
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -191,12 +180,10 @@ export function Composer({
   };
 
   const insertSnippet = (snippet: string) => {
-    setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n${snippet}` : snippet));
+    const current = draft.getSnapshot().text;
+    draft.edit(current.trim() ? `${current.trimEnd()}\n${snippet}` : snippet);
     setPlusOpen(false);
-    window.requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      adjustHeight();
-    });
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const placeholder =
@@ -374,10 +361,7 @@ export function Composer({
           value={text}
           disabled={cannotSend}
           placeholder={placeholder}
-          onChange={(e) => {
-            setText(e.target.value);
-            adjustHeight();
-          }}
+          onChange={(e) => draft.edit(e.target.value)}
           onKeyDown={handleKeyDown}
         />
 

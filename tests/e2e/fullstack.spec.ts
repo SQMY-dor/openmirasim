@@ -77,7 +77,7 @@ function startServer(port: number, dataDir: string): ChildProcess {
 }
 
 async function stopServer(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
@@ -92,15 +92,14 @@ async function stopServer(child: ChildProcess): Promise<void> {
   } else {
     child.kill("SIGTERM");
   }
-  await Promise.race([
-    exited,
-    new Promise<void>((resolve) =>
-      setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 5_000)
-    ),
-  ]);
+  const forceStop = setTimeout(() => child.kill("SIGKILL"), 5_000);
+  try {
+    // Restarting on the same port or removing the SQLite directory requires
+    // the old process to have exited, even when it needed a forced stop.
+    await exited;
+  } finally {
+    clearTimeout(forceStop);
+  }
 }
 
 test("automation, attention inbox and conversation branches use the live gateway", async ({ browser }) => {
@@ -525,8 +524,9 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
     git(["init", "-b", "main"]);
     git(["config", "user.email", "e2e@openmirasim.dev"]);
     git(["config", "user.name", "OpenMirasim E2E"]);
-    fs.writeFileSync(path.join(repoDir, "README.md"), "# Phase 1 Repo\n");
-    git(["add", "README.md"]);
+    const sourceFile = "worktree_" + "long_filename_".repeat(8) + ".txt";
+    fs.writeFileSync(path.join(repoDir, sourceFile), "# Phase 1 Repo\n");
+    git(["add", sourceFile]);
     git(["commit", "-m", "initial"]);
 
     const port = await findFreePort();
@@ -582,7 +582,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
         timeout: 10_000,
       });
 
-      // 3. Modify README.md inside the provisioned session worktree so Diff has real content
+      // 3. Modify the tracked file inside the provisioned session worktree.
       const sessionsRes = await fetch(`${baseUrl}/api/v1/sessions`, {
         headers: { Authorization: `Bearer ${TOKEN}` },
       });
@@ -595,8 +595,8 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       });
       const wt = (await wtRes.json()) as { path: string };
       fs.writeFileSync(
-        path.join(wt.path, "README.md"),
-        "# Phase 1 Repo\nphase1-e2e-live-diff\n"
+        path.join(wt.path, sourceFile),
+        "# Phase 1 Repo\nphase1-e2e-live-diff\n" + "source_line_".repeat(32)
       );
 
       // 4. Open WorktreeDrawer -> inspect Git Diff, File Tree + preview, Approval Rules
@@ -608,15 +608,23 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       );
 
       await page.locator("#tab-worktree-files").click();
-      const readmeBtn = page
+      const fileBtn = page
         .locator("#worktree-drawer")
-        .getByRole("button", { name: /README\.md/ });
-      await expect(readmeBtn).toBeVisible({ timeout: 10_000 });
-      await readmeBtn.click();
+        .getByRole("button", { name: sourceFile });
+      await expect(fileBtn).toBeVisible({ timeout: 10_000 });
+      await fileBtn.click();
       await expect(page.locator("#worktree-drawer")).toContainText(
         "phase1-e2e-live-diff",
         { timeout: 10_000 }
       );
+
+      // The filename wraps inside the drawer. Only the wide source line scrolls sideways.
+      const viewport = page.viewportSize()!;
+      await page.setViewportSize({ width: 320, height: 720 });
+      const overflow = (el: Element) => el.scrollWidth - el.clientWidth;
+      expect(await page.locator("#worktree-drawer .inspector-events").evaluate(overflow)).toBe(0);
+      expect(await page.locator(".file-preview pre").evaluate(overflow)).toBeGreaterThan(0);
+      await page.setViewportSize(viewport);
 
       await page.locator("#tab-approval-rules").click();
       await expect(page.locator("#worktree-drawer")).toContainText(

@@ -455,8 +455,38 @@ pub fn server_binary() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-struct Running {
+/// Owns the child from spawn through credential import and normal operation.
+/// Dropping a `std::process::Child` alone would leave the server running.
+struct ServerProcess {
     child: Child,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(self.child.id().to_string())
+                .status();
+            let deadline = Instant::now() + STOP_GRACE;
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Running {
+    process: ServerProcess,
     info: LocalServerInfo,
 }
 
@@ -489,7 +519,7 @@ impl LocalServer {
     ) -> Result<LocalServerInfo, String> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = running.as_mut() {
-            match r.child.try_wait() {
+            match r.process.child.try_wait() {
                 Ok(None) => return Ok(r.info.clone()),
                 // It exited: start a new one below.
                 _ => *running = None,
@@ -564,9 +594,12 @@ impl LocalServer {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to start {}: {e}", binary.display()))?;
+        let mut process = ServerProcess {
+            child: cmd
+                .spawn()
+                .map_err(|e| format!("failed to start {}: {e}", binary.display()))?,
+        };
+        let child = &mut process.child;
 
         // Drain stdout and stderr for the life of the process (a full pipe would stall the
         // server), handing the OM_READY line over once and buffering redacted log lines.
@@ -596,20 +629,27 @@ impl LocalServer {
                 eprintln!("[om-server] {}", redact_tokens(&line));
             }
         });
-        let ready = match wait_ready(&rx, &mut child) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
+        let ready = wait_ready(&rx, child)?;
 
-        if let Ok(token) = std::fs::read_to_string(&token_file) {
-            // Only remove the 0600 bootstrap token file AFTER the keychain write succeeds;
-            // deleting it on transient keychain failure would permanently lock out the owner.
-            save_token(token.trim())?;
-            let _ = std::fs::remove_file(&token_file);
+        match std::fs::read_to_string(&token_file) {
+            Ok(token) => {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(format!("empty Owner token file: {}", token_file.display()));
+                }
+                save_token(token)?;
+                if let Err(e) = std::fs::remove_file(&token_file)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    let warning =
+                        format!("Owner token saved, but removing owner.token failed: {e}");
+                    push_log_line(&self.logs, "desktop", &warning);
+                    eprintln!("[openmirasim-desktop] {warning}");
+                }
+            }
+            // An existing database normally has its Owner token in the keychain already.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("read {} failed: {e}", token_file.display())),
         }
 
         let (server_url, bound_port) = client_url_and_port(&ready.addr);
@@ -633,7 +673,7 @@ impl LocalServer {
             needs_upgrade: ready.api != SUPPORTED_API,
         };
         *running = Some(Running {
-            child,
+            process,
             info: info.clone(),
         });
         Ok(info)
@@ -642,7 +682,7 @@ impl LocalServer {
     /// The running server, if any.
     pub fn status(&self) -> Option<LocalServerInfo> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        match running.as_mut().map(|r| r.child.try_wait()) {
+        match running.as_mut().map(|r| r.process.child.try_wait()) {
             Some(Ok(None)) => running.as_ref().map(|r| r.info.clone()),
             Some(_) => {
                 *running = None;
@@ -654,30 +694,8 @@ impl LocalServer {
 
     /// Asks the server to shut down cleanly, then kills it after a grace period.
     pub fn stop(&self) {
-        let Some(mut r) = self
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(r.child.id().to_string())
-                .status();
-            let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline {
-                if matches!(r.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        let _ = r.child.kill();
-        let _ = r.child.wait();
+        // Keep starts serialized until the previous child has released its port.
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Stops any currently running local server cleanly and starts a fresh instance.
@@ -869,17 +887,26 @@ mod tests {
         );
     }
 
-    /// Runs a stand-in server script: prints a log line, the ready line, writes the
-    /// token file and stays up until stopped.
+    /// The stand-in creates the token only on first boot, like the real server.
     #[cfg(unix)]
     #[test]
-    fn starts_moves_the_token_and_stops() {
+    fn retries_owner_token_import_and_reaps_stopped_servers() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-om-server");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho 'starting'\nprintf 'omt_secret\\n' > \"$OM_BOOTSTRAP_TOKEN_FILE\"\necho 'OM_READY {\"addr\":\"0.0.0.0:41234\",\"version\":\"9.9.9\",\"api\":1}'\nexec sleep 30\n",
+            r#"#!/bin/sh
+set -e
+echo "$$" > "$OM_DATA_DIR/test-child.pid"
+if [ ! -f "$OM_DATA_DIR/openmirasim.db" ]; then
+    printf 'omt_secret\n' > "$OM_BOOTSTRAP_TOKEN_FILE"
+    touch "$OM_DATA_DIR/openmirasim.db"
+fi
+echo 'starting'
+echo 'OM_READY {"addr":"0.0.0.0:41234","version":"9.9.9","api":1}'
+exec sleep 30
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -897,8 +924,40 @@ mod tests {
             gateway_secret: None,
             static_dir: None,
         };
+        let assert_reaped = || {
+            let pid = std::fs::read_to_string(dir.path().join("server/test-child.pid")).unwrap();
+            assert!(
+                !Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success(),
+                "server child {pid} was left behind"
+            );
+        };
+        let token_file = dir.path().join("owner.token");
+        let error = server
+            .start_with_options(dir.path(), &opts, |_| Err("keychain locked".into()))
+            .unwrap_err();
+        assert_eq!(error, "keychain locked");
+        assert!(server.status().is_none());
+        assert_reaped();
+        let original = std::fs::read(&token_file).unwrap();
+        assert_eq!(original, b"omt_secret\n");
+
+        // An unreadable credential is a startup failure too. Preserve it for recovery.
+        std::fs::write(&token_file, [0xff]).unwrap();
+        server
+            .start_with_options(dir.path(), &opts, |_| panic!("invalid token"))
+            .unwrap_err();
+        assert_eq!(std::fs::read(&token_file).unwrap(), [0xff]);
+        assert_reaped();
+        std::fs::write(&token_file, original).unwrap();
+
         let info = server
             .start_with_options(dir.path(), &opts, |t| {
+                assert!(token_file.is_file());
                 *saved.lock().unwrap() = Some(t.to_string());
                 Ok(())
             })
@@ -930,6 +989,24 @@ mod tests {
         assert!(server.status().is_some());
         server.stop();
         assert!(server.status().is_none());
+        assert_reaped();
+        // The keychain write succeeded. A cleanup error should be observable while
+        // leaving the server available and keeping the credential out of the logs.
+        std::fs::write(&token_file, "omt_cleanup_fixture").unwrap();
+        server
+            .start_with_options(dir.path(), &opts, |token| {
+                assert_eq!(token, "omt_cleanup_fixture");
+                std::fs::remove_file(&token_file).unwrap();
+                std::fs::create_dir(&token_file).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(server.status().is_some());
+        let logs = server.read_logs(0).join("\n");
+        assert!(logs.contains("removing owner.token failed"));
+        assert!(!logs.contains("omt_cleanup_fixture"));
+        drop(server);
+        assert_reaped();
         unsafe { std::env::remove_var("OM_SERVER_BIN") };
     }
 }

@@ -85,6 +85,7 @@ fn network_and_home_and_readonly_paths() {
     assert_eq!(n, 2, "read-only path bound exactly once (src + dest)");
 }
 
+#[cfg(unix)]
 #[test]
 fn program_outside_system_paths_gets_only_itself_bound() {
     let bin = tempfile::tempdir().unwrap();

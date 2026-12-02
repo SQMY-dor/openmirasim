@@ -12,11 +12,14 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures::{SinkExt, StreamExt};
-use om_core::api::{ClientMessage, ListSessionsResponse, ServerMessage};
+use om_core::api::{
+    ApiErrorCode, ClientMessage, ListSessionsResponse, ServerMessage, SubmitPromptRequest,
+};
 use om_core::approval::{ApprovalDecision, ApprovalOptionKind};
 use om_core::auth::Principal;
 use om_core::content::{ContentBlock, Prompt};
 use om_core::event::{EventPayload, SessionEvent};
+use om_core::queue::SubmitMode;
 use om_core::session::SessionSummary;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -87,6 +90,8 @@ pub struct PendingApprovalSummary {
 
 enum WatcherEvent {
     Session(Box<SessionEvent>),
+    Subscribed(u64),
+    HistoryReset,
     Status(String),
 }
 
@@ -125,6 +130,14 @@ impl TuiState {
         self.sessions.get(self.selected)
     }
 
+    fn replace_sessions(&mut self, sessions: Vec<SessionSummary>) {
+        self.selected = self
+            .selected_session()
+            .and_then(|current| sessions.iter().position(|s| s.id == current.id))
+            .unwrap_or_else(|| self.selected.min(sessions.len().saturating_sub(1)));
+        self.sessions = sessions;
+    }
+
     pub fn current_approval(&self) -> Option<&PendingApprovalSummary> {
         self.pending_approvals.front()
     }
@@ -149,6 +162,28 @@ impl TuiState {
         self.transcript.clear();
         self.pending_approvals.clear();
         self.last_seq = 0;
+    }
+
+    fn apply_watcher_event(&mut self, event: WatcherEvent) {
+        match event {
+            WatcherEvent::Session(ev) => self.apply_event(&ev),
+            WatcherEvent::Status(line) => self.status_line = line,
+            WatcherEvent::Subscribed(head_seq) => {
+                if let Some(session) = self.sessions.get_mut(self.selected) {
+                    session.head_seq = head_seq;
+                }
+                self.status_line =
+                    "事件流已连接 · j/k 切换 · i 发指令 · t 直连 PTY · q 退出".into();
+            }
+            WatcherEvent::HistoryReset => {
+                self.reset_stream_view();
+                if let Some(session) = self.sessions.get_mut(self.selected) {
+                    session.head_seq = 0;
+                    session.status = om_core::session::SessionStatus::Starting;
+                }
+                self.status_line = "服务端会话历史已回退，正在从头同步…".into();
+            }
+        }
     }
 
     fn push_line(&mut self, line: String) {
@@ -598,6 +633,56 @@ async fn fetch_sessions(
     Ok(parsed.sessions)
 }
 
+async fn submit_draft(state: &mut TuiState, http: &Client, base: &Url, token: &str) {
+    let text = state.input_buffer.trim();
+    if text.is_empty() {
+        state.input_buffer.clear();
+        state.input_mode = false;
+        return;
+    }
+    let Some(session) = state.selected_session() else {
+        state.status_line = "暂无会话，草稿已保留 · Esc 退出输入后可按 r 刷新".into();
+        return;
+    };
+    let url = match validate_id("session_id", session.id.as_str())
+        .and_then(|sid| build_http_url(base, &["api", "v1", "sessions", sid, "prompts"]))
+    {
+        Ok(url) => url,
+        Err(e) => {
+            state.status_line = format!("无效会话 ID: {e}");
+            return;
+        }
+    };
+    let body = SubmitPromptRequest {
+        prompt: Prompt::text(text),
+        mode: Some(SubmitMode::Queue),
+    };
+    let result = http
+        .post(url)
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&body).unwrap())
+        .send()
+        .await;
+    match result {
+        Ok(r) if r.status().is_success() => {
+            state.input_buffer.clear();
+            state.input_mode = false;
+            state.status_line = "指令已发送".into();
+        }
+        Ok(r) => state.status_line = format!("发送失败: HTTP {}，草稿已保留", r.status()),
+        Err(e) => state.status_line = format!("发送失败: {e}，草稿已保留"),
+    }
+}
+
+fn subscribe_frame(session_id: &str, last_seq: u64) -> WsMessage {
+    let sub = ClientMessage::Subscribe {
+        session_id: session_id.into(),
+        last_seq,
+    };
+    WsMessage::Text(serde_json::to_string(&sub).unwrap().into())
+}
+
 fn spawn_event_watcher(
     base: Url,
     token: String,
@@ -650,30 +735,37 @@ fn spawn_event_watcher(
             }
 
             let mut fatal = false;
+            let mut subscribed = false;
             while let Some(frame_res) = ws.next().await {
                 let Ok(frame) = frame_res else {
                     break;
                 };
+                if matches!(frame, WsMessage::Close(_)) {
+                    // Tungstenite queued the reply to the peer's closing handshake.
+                    let _ = ws.flush().await;
+                    break;
+                }
                 if let WsMessage::Text(txt) = frame
                     && let Ok(msg) = serde_json::from_str::<ServerMessage>(&txt)
                 {
                     match msg {
                         ServerMessage::Welcome { .. } => {
-                            let sub = serde_json::to_string(&ClientMessage::Subscribe {
-                                session_id: session_id.clone().into(),
-                                last_seq,
-                            })
-                            .unwrap();
-                            if ws.send(WsMessage::Text(sub.into())).await.is_err() {
+                            if ws
+                                .send(subscribe_frame(&session_id, last_seq))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
-                        ServerMessage::Subscribed { .. } => {
-                            let _ = tx.send(WatcherEvent::Status(
-                                "事件流已同步 · j/k 切换 · i 发指令 · t 直连 PTY · q 退出".into(),
-                            ));
+                        ServerMessage::Subscribed {
+                            session_id: sid,
+                            head_seq,
+                        } if sid.as_str() == session_id => {
+                            subscribed = true;
+                            let _ = tx.send(WatcherEvent::Subscribed(head_seq));
                         }
-                        ServerMessage::Event { event } => {
+                        ServerMessage::Event { event } if subscribed => {
                             if event.session_id.as_str() == session_id {
                                 last_seq = last_seq.max(event.seq);
                                 if tx.send(WatcherEvent::Session(event)).is_err() {
@@ -683,16 +775,16 @@ fn spawn_event_watcher(
                         }
                         ServerMessage::Resync {
                             session_id: sid, ..
-                        } if sid.as_str() == session_id => {
+                        } if subscribed && sid.as_str() == session_id => {
+                            subscribed = false;
                             let _ = tx.send(WatcherEvent::Status(
                                 "检测到慢消费，正在按 last_seq 重新同步…".into(),
                             ));
-                            let sub = serde_json::to_string(&ClientMessage::Subscribe {
-                                session_id: session_id.clone().into(),
-                                last_seq,
-                            })
-                            .unwrap();
-                            if ws.send(WsMessage::Text(sub.into())).await.is_err() {
+                            if ws
+                                .send(subscribe_frame(&session_id, last_seq))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -704,6 +796,30 @@ fn spawn_event_watcher(
                                 .as_ref()
                                 .is_some_and(|sid| sid.as_str() != session_id)
                             {
+                                continue;
+                            }
+                            // Protocol v1 identifies this rejection with an explicit reset
+                            // instruction. Other invalid inputs must remain visible.
+                            if !subscribed
+                                && err_sid.is_some()
+                                && last_seq > 0
+                                && error.code == ApiErrorCode::InvalidInput
+                                && error.message.ends_with("; resubscribe from 0")
+                                && error.message.contains(&format!(
+                                    "last_seq {last_seq} is ahead of the session head "
+                                ))
+                            {
+                                last_seq = 0;
+                                if tx.send(WatcherEvent::HistoryReset).is_err() {
+                                    return;
+                                }
+                                if ws
+                                    .send(subscribe_frame(&session_id, last_seq))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                                 continue;
                             }
                             let code = format!("{:?}", error.code).to_lowercase();
@@ -944,22 +1060,17 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
 
     let mut guard = TerminalGuard::enter()?;
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WatcherEvent>();
-    let mut watcher: Option<tokio::task::JoinHandle<()>> = state.selected_session().map(|s| {
-        spawn_event_watcher(
-            base_url.clone(),
-            token.clone(),
-            s.id.to_string(),
-            ev_tx.clone(),
-        )
-    });
+    let subscribe = |session: Option<&SessionSummary>| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let watcher = session
+            .map(|s| spawn_event_watcher(base_url.clone(), token.clone(), s.id.to_string(), tx));
+        (watcher, rx)
+    };
+    let (mut watcher, mut ev_rx) = subscribe(state.selected_session());
 
     let res = 'tui: loop {
         while let Ok(msg) = ev_rx.try_recv() {
-            match msg {
-                WatcherEvent::Session(ev) => state.apply_event(&ev),
-                WatcherEvent::Status(line) => state.status_line = line,
-            }
+            state.apply_watcher_event(msg);
         }
 
         if let Err(e) = guard.terminal.draw(|f| render_tui(f, &state)) {
@@ -985,99 +1096,23 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
                     KeyCode::Char(c) => {
                         state.input_buffer.push(c);
                     }
-                    KeyCode::Enter => {
-                        let prompt_text = state.input_buffer.trim().to_string();
-                        state.input_buffer.clear();
-                        state.input_mode = false;
-                        if !prompt_text.is_empty()
-                            && let Some(sid) = state.selected_session().map(|s| s.id.to_string())
-                        {
-                            match validate_id("session_id", &sid).and_then(|valid_sid| {
-                                build_http_url(
-                                    &base_url,
-                                    &["api", "v1", "sessions", valid_sid, "prompts"],
-                                )
-                            }) {
-                                Ok(url) => {
-                                    let body = serde_json::to_vec(&json!({
-                                        "prompt": Prompt::text(prompt_text),
-                                        "mode": "queue",
-                                    }))
-                                    .unwrap();
-                                    match http
-                                        .post(url)
-                                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                                        .header(CONTENT_TYPE, "application/json")
-                                        .body(body)
-                                        .send()
-                                        .await
-                                    {
-                                        Ok(r) if r.status().is_success() => {
-                                            state.status_line = "指令已发送".into();
-                                        }
-                                        Ok(r) => {
-                                            state.status_line =
-                                                format!("发送失败: HTTP {}", r.status());
-                                        }
-                                        Err(e) => {
-                                            state.status_line = format!("发送失败: {e}");
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    state.status_line = format!("无效会话 ID: {e}");
-                                }
-                            }
-                        }
-                    }
+                    KeyCode::Enter => submit_draft(&mut state, &http, &base_url, &token).await,
                     _ => {}
                 }
                 continue;
             }
 
+            let previous_id = state.selected_session().map(|s| s.id.clone());
             match key.code {
                 KeyCode::Char('q') => break 'tui Ok(()),
-                KeyCode::Char('j') | KeyCode::Down => {
-                    state.select_next();
-                    if let Some(h) = watcher.take() {
-                        h.abort();
-                    }
-                    while ev_rx.try_recv().is_ok() {}
-                    state.reset_stream_view();
-                    if let Some(s) = state.selected_session() {
-                        watcher = Some(spawn_event_watcher(
-                            base_url.clone(),
-                            token.clone(),
-                            s.id.to_string(),
-                            ev_tx.clone(),
-                        ));
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    state.select_prev();
-                    if let Some(h) = watcher.take() {
-                        h.abort();
-                    }
-                    while ev_rx.try_recv().is_ok() {}
-                    state.reset_stream_view();
-                    if let Some(s) = state.selected_session() {
-                        watcher = Some(spawn_event_watcher(
-                            base_url.clone(),
-                            token.clone(),
-                            s.id.to_string(),
-                            ev_tx.clone(),
-                        ));
-                    }
-                }
+                KeyCode::Char('j') | KeyCode::Down => state.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => state.select_prev(),
                 KeyCode::Char('i') => {
                     state.input_mode = true;
                 }
                 KeyCode::Char('r') => match fetch_sessions(&http, &base_url, &token).await {
                     Ok(list) => {
-                        state.sessions = list;
-                        if state.selected >= state.sessions.len() && !state.sessions.is_empty() {
-                            state.selected = state.sessions.len() - 1;
-                        }
+                        state.replace_sessions(list);
                         state.status_line = "已刷新会话列表".into();
                     }
                     Err(e) => {
@@ -1137,6 +1172,13 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
                 }
                 _ => {}
             }
+            if previous_id.as_ref() != state.selected_session().map(|s| &s.id) {
+                if let Some(h) = watcher.take() {
+                    h.abort();
+                }
+                state.reset_stream_view();
+                (watcher, ev_rx) = subscribe(state.selected_session());
+            }
         }
     };
 
@@ -1155,12 +1197,9 @@ mod tests {
     use om_core::session::{SessionConfig, SessionStatus};
     use ratatui::backend::TestBackend;
 
-    #[test]
-    fn ratatui_dashboard_renders_sessions_events_and_approval_banner() {
-        let mut state = TuiState::new("http://127.0.0.1:4939");
-        let sid = SessionId::from("sess-tui-1");
-        state.sessions.push(SessionSummary {
-            id: sid.clone(),
+    fn session(id: &str) -> SessionSummary {
+        SessionSummary {
+            id: SessionId::from(id),
             space_id: SpaceId::from("space-1"),
             config: SessionConfig {
                 harness_id: "opencode".into(),
@@ -1175,7 +1214,183 @@ mod tests {
             native_session_id: None,
             created_at: 0,
             updated_at: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_history_resets_the_watcher_and_stream_view_once() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{WebSocketStream, accept_async};
+
+        async fn receive(ws: &mut WebSocketStream<TcpStream>) -> ClientMessage {
+            let frame = ws.next().await.unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        async fn send(ws: &mut WebSocketStream<TcpStream>, frame: serde_json::Value) {
+            ws.send(WsMessage::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn connect(listener: &TcpListener, cursor: u64) -> WebSocketStream<TcpStream> {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Hello { .. }
+            ));
+            send(
+                &mut ws,
+                json!({"type":"welcome","protocol_version":1,"server_version":"test"}),
+            )
+            .await;
+            assert!(
+                matches!(receive(&mut ws).await, ClientMessage::Subscribe { session_id, last_seq }
+                if session_id.as_str() == "s" && last_seq == cursor)
+            );
+            ws
+        }
+        let subscribed = |head| json!({"type": "subscribed", "session_id": "s", "head_seq": head});
+        let event = |seq, text| {
+            json!({
+                "type": "event",
+                "event": {
+                    "session_id": "s", "seq": seq, "ts": 0,
+                    "payload": {"type": "error", "message": text}
+                }
+            })
+        };
+        let invalid = |message| {
+            json!({
+                "type": "error", "session_id": "s",
+                "error": {"code": "invalid_input", "message": message}
+            })
+        };
+        let rejected =
+            "invalid input: last_seq 2 is ahead of the session head 1; resubscribe from 0";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut state = TuiState::new(base.as_str());
+        state.sessions.push(session("s"));
+        state.pending_approvals.push_back(PendingApprovalSummary {
+            id: "old".into(),
+            title: "old".into(),
+            allow_option: "y".into(),
+            allow_label: "y".into(),
+            reject_option: "n".into(),
+            reject_label: "n".into(),
         });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watcher = spawn_event_watcher(base, String::new(), "s".into(), tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ws = connect(&listener, 0).await;
+            send(&mut ws, subscribed(2)).await;
+            send(&mut ws, event(2, "old")).await;
+            while state.last_seq != 2 {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            ws.close(None).await.unwrap();
+
+            let mut ws = connect(&listener, 2).await;
+            send(
+                &mut ws,
+                invalid("unrelated input error; resubscribe from 0"),
+            )
+            .await;
+            while !state.status_line.contains("unrelated input error") {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            assert_eq!(state.last_seq, 2);
+            assert!(state.current_approval().is_some());
+            send(&mut ws, invalid(rejected)).await;
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Subscribe { last_seq: 0, .. }
+            ));
+            send(&mut ws, invalid(rejected)).await;
+            send(&mut ws, event(2, "stale frame")).await;
+            send(&mut ws, subscribed(1)).await;
+            send(&mut ws, event(1, "restored")).await;
+            while state.last_seq != 1 {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            assert_eq!(state.transcript, ["[#1] [ERROR] restored"]);
+            assert!(state.current_approval().is_none());
+            assert_eq!(state.sessions[0].head_seq, 1);
+            send(&mut ws, json!({"type":"resync","session_id":"s"})).await;
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Subscribe { last_seq: 1, .. }
+            ));
+        })
+        .await
+        .expect("watcher should recover and resume from the restored history");
+        watcher.abort();
+    }
+
+    #[test]
+    fn refresh_preserves_selected_id_or_selects_a_remaining_session() {
+        let mut state = TuiState::new("http://127.0.0.1:4939");
+        state.replace_sessions(vec![session("a"), session("b")]);
+        state.select_next();
+        state.replace_sessions(vec![session("b"), session("c"), session("a")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "b");
+        state.select_prev();
+        state.replace_sessions(vec![session("b"), session("c")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "c");
+        state.replace_sessions(vec![]);
+        assert!(state.selected_session().is_none());
+        state.replace_sessions(vec![session("d"), session("e")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "d");
+    }
+
+    #[tokio::test]
+    async fn keeps_the_draft_until_submission_succeeds() {
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let route = post(move |Json(request): Json<SubmitPromptRequest>| {
+            let attempts = attempts.clone();
+            async move {
+                assert_eq!(request.prompt, Prompt::text("retry me"));
+                assert_eq!(request.mode, Some(SubmitMode::Queue));
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::ACCEPTED,
+                }
+            }
+        });
+        let app = Router::new().route("/api/v1/sessions/s/prompts", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        let mut state = TuiState::new(base.as_str());
+        state.input_mode = true;
+        state.input_buffer = "  retry me  ".into();
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(state.input_mode);
+        assert_eq!(state.input_buffer, "  retry me  ");
+        state.replace_sessions(vec![session("s")]);
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(state.status_line.contains("503"));
+        assert!(state.input_mode);
+        assert_eq!(state.input_buffer, "  retry me  ");
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(!state.input_mode);
+        assert!(state.input_buffer.is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn ratatui_dashboard_renders_sessions_events_and_approval_banner() {
+        let mut state = TuiState::new("http://127.0.0.1:4939");
+        let sid = SessionId::from("sess-tui-1");
+        state.sessions.push(session(sid.as_str()));
         state.apply_event(&SessionEvent {
             session_id: sid.clone(),
             seq: 1,

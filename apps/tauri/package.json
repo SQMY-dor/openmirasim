@@ -8,6 +8,6 @@
     "build": "pnpm --filter @openmirasim/web build && cargo tauri build",
     "typecheck": "node -e \"const fs=require('fs'); for (const f of ['src-tauri/tauri.conf.json','src-tauri/capabilities/default.json','src-tauri/capabilities/desktop.json','src-tauri/tauri.bundled.conf.json']) JSON.parse(fs.readFileSync(f,'utf8')); console.log('tauri configs valid');\"",
     "build:bundled": "bash ../../scripts/bundle-om-server.sh && pnpm --filter @openmirasim/web build && cargo tauri build --config src-tauri/tauri.bundled.conf.json",
-    "dev:local": "bash ../../scripts/bundle-om-server.sh && OM_SERVER_BIN=$(ls ../../target/*/release/om-server | head -1) cargo tauri dev"
+    "dev:local": "bash ../../scripts/bundle-om-server.sh --dev"
   }
 }

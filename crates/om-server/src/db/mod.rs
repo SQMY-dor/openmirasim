@@ -36,6 +36,7 @@ mod tests;
 mod usage_dashboard;
 mod workspaces;
 
+pub(crate) use pools::ImportPool;
 pub use pools::{AccountChange, PoolSnapshot, StoredAccountState, StoredPoolAccount};
 pub use workspaces::{StoredWorkspace, StoredWorktree};
 

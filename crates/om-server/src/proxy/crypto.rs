@@ -190,8 +190,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// Decodes hex; `None` on odd length or any non-hex byte (never panics on non-ASCII).
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    let (pairs, remainder) = s.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
     let val = |c: u8| match c {
@@ -200,8 +200,9 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     };
-    b.chunks_exact(2)
-        .map(|p| Some(val(p[0])? << 4 | val(p[1])?))
+    pairs
+        .iter()
+        .map(|&[high, low]| Some(val(high)? << 4 | val(low)?))
         .collect()
 }
 

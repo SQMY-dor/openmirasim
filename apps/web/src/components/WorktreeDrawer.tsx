@@ -304,8 +304,8 @@ export function WorktreeDrawer({
               <div className="file-preview">
                 <div className="drawer-meta-row">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <FileCode2 size={13} />
-                    <strong style={{ fontSize: 12 }}>{selectedFile.path}</strong>
+                    <FileCode2 size={13} style={{ flexShrink: 0 }} />
+                    <strong style={{ fontSize: 12, overflowWrap: "anywhere" }}>{selectedFile.path}</strong>
                   </span>
                   <button
                     type="button"

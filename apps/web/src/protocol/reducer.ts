@@ -173,7 +173,7 @@ export function applySessionEvent(
     };
   }
 
-  const hasGap = state.lastSeq > 0 && record.seq > state.lastSeq + 1;
+  const hasGap = record.seq > state.lastSeq + 1;
   if (hasGap) {
     // Hold `lastSeq` at the last contiguous sequence number so the caller triggers a
     // `Subscribe { last_seq }` resync instead of silently skipping missing events.

@@ -80,7 +80,7 @@ pub struct WorktreeDiff {
     pub files: Vec<FileChange>,
     /// Unified diff (untracked files included as new files).
     pub patch: String,
-    /// `patch` was cut at the server's size limit.
+    /// Server limits omitted part of the file list or unified diff.
     pub truncated: bool,
 }
 

@@ -736,7 +736,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
     let expectedHeadSeq = 0;
     let caughtUp = false;
     let didResetCursor = false;
-    let resyncPending = false;
+    let awaitingSubscription = true;
 
     const clearPong = () => {
       if (pongTimer !== null) {
@@ -765,6 +765,21 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
       return `${wsBase}/ws/events?${params.toString()}`;
     };
 
+    const resync = () => {
+      if (closed || fatalError || awaitingSubscription || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      awaitingSubscription = true;
+      caughtUp = false;
+      handlers.onResync?.();
+      handlers.onStateChange("catching_up", null);
+      sendFrame(ws, {
+        type: "subscribe",
+        session_id: sessionId,
+        last_seq: getLastSeq(),
+      });
+    };
+
     const scheduleReconnect = (reason: string) => {
       if (closed || fatalError) return;
       attempt += 1;
@@ -781,7 +796,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
       if (closed || fatalError) return;
       caughtUp = false;
       didResetCursor = false;
-      resyncPending = false;
+      awaitingSubscription = true;
       handlers.onStateChange(
         attempt === 0 ? "connecting" : "reconnecting",
         null
@@ -843,7 +858,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
           case "subscribed": {
             if (msg.session_id !== sessionId) return;
             attempt = 0;
-            resyncPending = false;
+            awaitingSubscription = false;
             expectedHeadSeq = msg.head_seq;
             handlers.onHeadSeq?.(msg.head_seq);
             if (getLastSeq() >= msg.head_seq) {
@@ -858,31 +873,21 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
           case "event": {
             if (msg.event.session_id !== sessionId) return;
             handlers.onEvent(msg.event);
-            if (!caughtUp && getLastSeq() >= expectedHeadSeq) {
+            if (!awaitingSubscription && !caughtUp && getLastSeq() >= expectedHeadSeq) {
               caughtUp = true;
               handlers.onStateChange("connected", null);
             }
             break;
           }
           case "resync": {
-            if (msg.session_id !== sessionId) return;
-            if (resyncPending) break;
-            resyncPending = true;
-            caughtUp = false;
-            handlers.onResync?.();
-            handlers.onStateChange("catching_up", null);
-            sendFrame(socket, {
-              type: "subscribe",
-              session_id: sessionId,
-              last_seq: getLastSeq(),
-            });
+            if (msg.session_id === sessionId) resync();
             break;
           }
           case "error": {
             if (msg.error.code === "invalid_input" && !didResetCursor && getLastSeq() > 0) {
               // Recover cleanly when client `last_seq` exceeds server `head_seq` (e.g., DB reset).
               didResetCursor = true;
-              resyncPending = true;
+              awaitingSubscription = true;
               caughtUp = false;
               handlers.onResetCursor?.();
               handlers.onResync?.();
@@ -951,20 +956,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
         }
         handlers.onStateChange("disconnected", null);
       },
-      resync: () => {
-        if (closed || fatalError || resyncPending || !ws || ws.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        resyncPending = true;
-        caughtUp = false;
-        handlers.onResync?.();
-        handlers.onStateChange("catching_up", null);
-        sendFrame(ws, {
-          type: "subscribe",
-          session_id: sessionId,
-          last_seq: getLastSeq(),
-        });
-      },
+      resync,
     };
   }
 }

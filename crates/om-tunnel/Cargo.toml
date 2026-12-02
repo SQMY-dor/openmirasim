@@ -2,7 +2,7 @@
 name = "om-tunnel"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.85"
 license.workspace = true
 description = "End-to-end encrypted tunnel between OpenMirasim clients and servers through a private gateway"
 

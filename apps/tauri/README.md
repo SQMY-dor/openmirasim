@@ -16,10 +16,7 @@ Cross-platform desktop client (**Linux / macOS / Windows**) wrapping the shared 
 ## Development & Packaging
 
 ```bash
-# Terminal 1: start shared Web frontend dev server
-pnpm --filter @openmirasim/web dev
-
-# Terminal 2: start Tauri v2 desktop thin shell
+# Start the Tauri desktop shell and its shared Web dev server
 pnpm --filter @openmirasim/tauri dev
 
 # Production desktop installer (.AppImage / .deb / .dmg / .msi)

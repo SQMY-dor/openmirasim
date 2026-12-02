@@ -410,7 +410,7 @@ impl AcpHarness {
             if !can_load {
                 return Err(CoreError::Unsupported {
                     harness: self.id.clone(),
-                    capability: "resume (session/load)",
+                    capability: super::RESUME_CAPABILITY,
                 });
             }
             state

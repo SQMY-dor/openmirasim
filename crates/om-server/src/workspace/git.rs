@@ -275,10 +275,11 @@ impl Git {
     }
 }
 
-/// Splits NUL-separated git output.
-pub(crate) fn split_z(out: &[u8]) -> Vec<String> {
-    out.split(|b| *b == 0)
+/// A capped `-z` response can end in the middle of a field. Only consume fields
+/// whose terminating NUL was actually read.
+pub(crate) fn split_z(out: &[u8]) -> impl Iterator<Item = String> + '_ {
+    out.split_inclusive(|b| *b == 0)
+        .filter_map(|field| field.strip_suffix(&[0]))
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
 }

@@ -10,7 +10,7 @@
 
 | 类别 | 选型 | 说明 |
 | --- | --- | --- |
-| 语言与工具链 | **Rust（Stable，MSRV 1.85）** | 低内存占用、单二进制部署、可靠承载 30 人团队多路 Agent 会话 |
+| 语言与工具链 | **Rust（Stable，完整工作区需要 1.89+）** | 低内存占用、单二进制部署、可靠承载 30 人团队多路 Agent 会话 |
 | 异步运行时 | **Tokio** | 高并发网络 I/O、单会话 Actor 调度、子进程管理与超时回收 |
 | HTTP / WebSocket | **Axum + Tower** | REST 控制面、`/ws/events`（JSON 文本帧）、`/ws/pty/:id`（Binary 帧）及静态前端托管 |
 | 跨端类型契约 | **`serde` + `ts-rs`** | 以 `om-core` 的 Rust 类型为单一事实源，自动生成 TypeScript 类型并在 CI 校验 |
@@ -60,7 +60,7 @@
 
 ### 3.1 基础工具链版本
 
-- **Rust**：通过根目录 [`rust-toolchain.toml`](../rust-toolchain.toml) 固定 `stable` 通道与 `rustfmt`/`clippy` 组件（MSRV `1.85`）。
+- **Rust**：通过根目录 [`rust-toolchain.toml`](../rust-toolchain.toml) 固定 `stable` 通道与 `rustfmt`/`clippy` 组件。构建完整工作区需要 Rust 1.89 或更高版本，服务端使用的 `rusqlite` 要求 1.89。
 - **Node.js / pnpm**：通过根目录 [`package.json`](../package.json) 的 `engines`（`node >= 22`、`pnpm >= 10`）与 `packageManager` 字段约束。
 - **Linux x86_64 链接加速**：通过仓库级 [`.cargo/config.toml`](../.cargo/config.toml) 配置 `clang` + `lld`（不再修改开发者本机全局 `$CARGO_HOME/config.toml`）。
 

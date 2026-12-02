@@ -71,21 +71,6 @@ fn env_opt_bool(key: &str) -> Option<bool> {
     }
 }
 
-/// Writes a secret to a new file only its owner can read; never replaces an existing one.
-fn write_secret_file(path: &Path, secret: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    f.write_all(secret.as_bytes())?;
-    f.sync_all()
-}
-
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -245,8 +230,39 @@ async fn shutdown_signal() {
     }
 }
 
+const HELP: &str = "\
+OpenMirasim central server
+
+Usage: om-server [OPTIONS]
+
+Run without arguments to start the server. Configure the service through environment variables.
+
+Options:
+  -h, --help       Print help
+  -V, --version    Print version
+
+Environment:
+  OM_BIND          Listening address (default: 127.0.0.1:4939)
+  OM_DATA_DIR      Data directory (default: ./data)";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(arg) = args.next() else {
+        return serve();
+    };
+    if args.next().is_some() {
+        return Err("unexpected argument. Run `om-server --help` for usage.".into());
+    }
+    match arg.to_str() {
+        Some("-h" | "--help") => println!("{HELP}"),
+        Some("-V" | "--version") => println!("om-server {}", env!("CARGO_PKG_VERSION")),
+        _ => return Err("unknown argument. Run `om-server --help` for usage.".into()),
+    }
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -300,23 +316,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bootstrap the first Owner member & device token on a brand-new database.
     let auth_svc = Auth::new(db.clone());
     let owner_name = env_non_empty("OM_OWNER_NAME").unwrap_or_else(|| "Owner".into());
-    if let Some((owner, issued)) = auth_svc
+    if let Some(path) = env_non_empty("OM_BOOTSTRAP_TOKEN_FILE") {
+        if let Some(owner) = auth_svc
+            .bootstrap_owner_to_file(
+                &default_space_id,
+                &owner_name,
+                "bootstrap-owner",
+                Path::new(&path),
+            )
+            .await?
+        {
+            eprintln!(
+                "Bootstrapped initial Owner `{}` ({}); its device token was written to {path}",
+                owner.display_name, owner.id
+            );
+        }
+    } else if let Some((owner, issued)) = auth_svc
         .bootstrap_owner(&default_space_id, &owner_name, "bootstrap-owner")
         .await?
     {
-        match env_non_empty("OM_BOOTSTRAP_TOKEN_FILE") {
-            Some(path) => {
-                write_secret_file(Path::new(&path), &issued.secret)?;
-                eprintln!(
-                    "Bootstrapped initial Owner `{}` ({}); its device token was written to {path}",
-                    owner.display_name, owner.id
-                );
-            }
-            None => eprintln!(
-                "Bootstrapped initial Owner `{}` ({}). One-time device token (save now, never printed again):\n  {}",
-                owner.display_name, owner.id, issued.secret
-            ),
-        }
+        eprintln!(
+            "Bootstrapped initial Owner `{}` ({}). One-time device token (save now, never printed again):\n  {}",
+            owner.display_name, owner.id, issued.secret
+        );
     }
 
     // Static OM_TOKEN is optional: when omitted, pure RBAC device tokens (`omt_...`) are used.

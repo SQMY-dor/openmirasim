@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: ".",
-  testMatch: "workbench.spec.ts",
+  testMatch: ["workbench.spec.ts", "pwa-recovery.spec.ts"],
   timeout: 30_000,
   retries: 0,
   use: {

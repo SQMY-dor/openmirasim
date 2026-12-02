@@ -7,7 +7,7 @@
 use super::members::authorize_in;
 use super::{Authorize, Db, audit, enum_str, from_json, parse_enum, storage, to_json};
 use om_core::auth::Action;
-use om_core::ids::{PoolAccountId, PoolId, SpaceId};
+use om_core::ids::{MemberId, PoolAccountId, PoolId, SpaceId};
 use om_core::subscription_pool::{
     MAX_ACCOUNTS_PER_POOL, MAX_POOLS_PER_SPACE, PoolAccountState, PoolAccountSummary,
     SubscriptionPool, UpdatePoolRequest, validate_drain_threshold, validate_name,
@@ -270,6 +270,150 @@ fn unique_name(e: rusqlite::Error, name: &str) -> CoreError {
     }
 }
 
+/// An explicit destination, or a provider whose default pool is resolved at commit time.
+pub(crate) enum ImportPool {
+    Existing(PoolId),
+    DefaultOrNew(SubscriptionPool),
+}
+
+fn insert_pool_in(
+    tx: &Transaction<'_>,
+    pool: &SubscriptionPool,
+    actor: &MemberId,
+) -> CoreResult<()> {
+    validate_name("pool name", &pool.name)?;
+    validate_drain_threshold(pool.drain_threshold_pct)?;
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM subscription_pools WHERE space_id = ?1",
+            [pool.space_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if count as usize >= MAX_POOLS_PER_SPACE {
+        return Err(CoreError::LimitExceeded(format!(
+            "a space holds at most {MAX_POOLS_PER_SPACE} pools"
+        )));
+    }
+    if let Some(fb) = &pool.fallback_pool_id {
+        check_fallback(tx, pool, fb)?;
+    }
+    let has_default: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscription_pools
+             WHERE space_id = ?1 AND provider = ?2 AND is_default = 1)",
+            params![pool.space_id.as_str(), pool.provider],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    tx.execute(
+        "INSERT INTO subscription_pools (id, space_id, name, provider, strategy,
+             drain_threshold_pct, sticky_ttl_secs, fallback_pool_id, is_default,
+             enabled, created_at, updated_at, rate_limit_placement, session_affinity)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10, ?11, ?12)",
+        params![
+            pool.id.as_str(),
+            pool.space_id.as_str(),
+            pool.name,
+            pool.provider,
+            enum_str(&pool.strategy),
+            pool.drain_threshold_pct,
+            pool.sticky_ttl_secs,
+            pool.fallback_pool_id.as_ref().map(|p| p.as_str()),
+            pool.enabled,
+            pool.created_at,
+            enum_str(&pool.rate_limit_placement),
+            enum_str(&pool.session_affinity),
+        ],
+    )
+    .map_err(|e| unique_name(e, &pool.name))?;
+    if pool.is_default || !has_default {
+        make_default_in(tx, pool)?;
+    }
+    audit::insert(
+        tx,
+        Some(actor),
+        "pool.created",
+        pool.id.as_str(),
+        &serde_json::json!({"name": pool.name, "provider": pool.provider}),
+    )?;
+    Ok(())
+}
+
+fn insert_account_in(
+    tx: &Transaction<'_>,
+    pool: &SubscriptionPool,
+    account: &mut StoredPoolAccount,
+    priority: Option<u32>,
+    actor: &MemberId,
+) -> CoreResult<()> {
+    validate_name("account label", &account.summary.label)?;
+    account.summary.pool_id = pool.id.clone();
+    match account.summary.kind {
+        om_core::subscription_pool::PoolAccountKind::ClaudeOauth
+            if !pool.provider.eq_ignore_ascii_case("anthropic") =>
+        {
+            return Err(CoreError::InvalidInput(
+                "claude_oauth accounts can only be added to an anthropic pool".into(),
+            ));
+        }
+        om_core::subscription_pool::PoolAccountKind::CodexOauth
+            if pool.provider.eq_ignore_ascii_case("anthropic") =>
+        {
+            return Err(CoreError::InvalidInput(
+                "codex_oauth accounts can only be added to an OpenAI-compatible pool".into(),
+            ));
+        }
+        _ => {}
+    }
+    let (count, max_priority): (i64, Option<i64>) = tx
+        .query_row(
+            "SELECT COUNT(*), MAX(priority) FROM pool_accounts WHERE pool_id = ?1",
+            [pool.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(storage)?;
+    if count as usize >= MAX_ACCOUNTS_PER_POOL {
+        return Err(CoreError::LimitExceeded(format!(
+            "a pool holds at most {MAX_ACCOUNTS_PER_POOL} accounts"
+        )));
+    }
+    account.summary.priority = match priority {
+        Some(p) => p,
+        None => max_priority.map_or(0, |m| (m + 1).min(u32::MAX as i64) as u32),
+    };
+    let s = &account.summary;
+    tx.execute(
+        "INSERT INTO pool_accounts (id, pool_id, label, priority, kind,
+             secret_ciphertext, upstream_base_url, has_egress_proxy, max_concurrency,
+             soft_limit_requests_5h, enabled, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        params![
+            s.id.as_str(),
+            s.pool_id.as_str(),
+            s.label,
+            s.priority,
+            enum_str(&s.kind),
+            account.secret_ciphertext,
+            s.upstream_base_url,
+            s.has_egress_proxy,
+            s.max_concurrency,
+            s.soft_limit_requests_5h,
+            s.enabled,
+            s.created_at,
+        ],
+    )
+    .map_err(storage)?;
+    audit::insert(
+        tx,
+        Some(actor),
+        "pool.account_added",
+        s.id.as_str(),
+        &serde_json::json!({"pool_id": s.pool_id, "label": s.label, "kind": s.kind}),
+    )?;
+    Ok(())
+}
+
 impl Db {
     /// Creates a pool. It becomes the space's default for its provider when
     /// `pool.is_default` is set or the provider has no default yet.
@@ -278,68 +422,13 @@ impl Db {
         pool: SubscriptionPool,
         auth: Authorize,
     ) -> CoreResult<SubscriptionPool> {
-        validate_name("pool name", &pool.name)?;
-        validate_drain_threshold(pool.drain_threshold_pct)?;
         let actor = auth.actor.clone();
         self.write(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
             require_admin(&tx, auth, &pool.space_id)?;
-            let count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM subscription_pools WHERE space_id = ?1",
-                    [pool.space_id.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            if count as usize >= MAX_POOLS_PER_SPACE {
-                return Err(CoreError::LimitExceeded(format!(
-                    "a space holds at most {MAX_POOLS_PER_SPACE} pools"
-                )));
-            }
-            if let Some(fb) = &pool.fallback_pool_id {
-                check_fallback(&tx, &pool, fb)?;
-            }
-            let has_default: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM subscription_pools
-                     WHERE space_id = ?1 AND provider = ?2 AND is_default = 1)",
-                    params![pool.space_id.as_str(), pool.provider],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            tx.execute(
-                "INSERT INTO subscription_pools (id, space_id, name, provider, strategy,
-                     drain_threshold_pct, sticky_ttl_secs, fallback_pool_id, is_default,
-                     enabled, created_at, updated_at, rate_limit_placement, session_affinity)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10, ?11, ?12)",
-                params![
-                    pool.id.as_str(),
-                    pool.space_id.as_str(),
-                    pool.name,
-                    pool.provider,
-                    enum_str(&pool.strategy),
-                    pool.drain_threshold_pct,
-                    pool.sticky_ttl_secs,
-                    pool.fallback_pool_id.as_ref().map(|p| p.as_str()),
-                    pool.enabled,
-                    pool.created_at,
-                    enum_str(&pool.rate_limit_placement),
-                    enum_str(&pool.session_affinity),
-                ],
-            )
-            .map_err(|e| unique_name(e, &pool.name))?;
-            if pool.is_default || !has_default {
-                make_default_in(&tx, &pool)?;
-            }
-            audit::insert(
-                &tx,
-                Some(&actor),
-                "pool.created",
-                pool.id.as_str(),
-                &serde_json::json!({"name": pool.name, "provider": pool.provider}),
-            )?;
+            insert_pool_in(&tx, &pool, &actor)?;
             let created = get_pool_in(&tx, &pool.id)?;
             tx.commit().map_err(storage)?;
             Ok(created)
@@ -530,81 +619,62 @@ impl Db {
         priority: Option<u32>,
         auth: Authorize,
     ) -> CoreResult<StoredPoolAccount> {
-        validate_name("account label", &account.summary.label)?;
         let actor = auth.actor.clone();
         self.write(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
             let pool = pool_for_admin(&tx, auth, &account.summary.pool_id)?;
-            match account.summary.kind {
-                om_core::subscription_pool::PoolAccountKind::ClaudeOauth
-                    if !pool.provider.eq_ignore_ascii_case("anthropic") =>
-                {
-                    return Err(CoreError::InvalidInput(
-                        "claude_oauth accounts can only be added to an anthropic pool".into(),
-                    ));
-                }
-                om_core::subscription_pool::PoolAccountKind::CodexOauth
-                    if pool.provider.eq_ignore_ascii_case("anthropic") =>
-                {
-                    return Err(CoreError::InvalidInput(
-                        "codex_oauth accounts can only be added to an OpenAI-compatible pool"
-                            .into(),
-                    ));
-                }
-                _ => {}
-            }
-            let (count, max_priority): (i64, Option<i64>) = tx
-                .query_row(
-                    "SELECT COUNT(*), MAX(priority) FROM pool_accounts WHERE pool_id = ?1",
-                    [pool.id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(storage)?;
-            if count as usize >= MAX_ACCOUNTS_PER_POOL {
-                return Err(CoreError::LimitExceeded(format!(
-                    "a pool holds at most {MAX_ACCOUNTS_PER_POOL} accounts"
-                )));
-            }
-            account.summary.priority = match priority {
-                Some(p) => p,
-                None => max_priority.map_or(0, |m| (m + 1).min(u32::MAX as i64) as u32),
-            };
-            let s = &account.summary;
-            tx.execute(
-                "INSERT INTO pool_accounts (id, pool_id, label, priority, kind,
-                     secret_ciphertext, upstream_base_url, has_egress_proxy, max_concurrency,
-                     soft_limit_requests_5h, enabled, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-                params![
-                    s.id.as_str(),
-                    s.pool_id.as_str(),
-                    s.label,
-                    s.priority,
-                    enum_str(&s.kind),
-                    account.secret_ciphertext,
-                    s.upstream_base_url,
-                    s.has_egress_proxy,
-                    s.max_concurrency,
-                    s.soft_limit_requests_5h,
-                    s.enabled,
-                    s.created_at,
-                ],
-            )
-            .map_err(storage)?;
-            audit::insert(
-                &tx,
-                Some(&actor),
-                "pool.account_added",
-                s.id.as_str(),
-                &serde_json::json!({"pool_id": s.pool_id, "label": s.label, "kind": s.kind}),
-            )?;
+            insert_account_in(&tx, &pool, &mut account, priority, &actor)?;
             let stored = get_account_in(&tx, &account.summary.id)?;
             tx.commit().map_err(storage)?;
             Ok(stored)
         })
         .await
+    }
+
+    /// Resolve the destination and commit every imported account and audit entry together.
+    pub(crate) async fn import_pool_accounts(
+        &self,
+        space: &SpaceId,
+        target: ImportPool,
+        accounts: Vec<StoredPoolAccount>,
+        auth: Authorize,
+    ) -> CoreResult<(PoolId, bool)> {
+        let space = space.clone();
+        let actor = auth.actor.clone();
+        self.write(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
+            require_admin(&tx, auth, &space)?;
+            let (pool, created) = match target {
+                ImportPool::Existing(id) => {
+                    let pool = get_pool_in(&tx, &id)?;
+                    if pool.space_id != space {
+                        return Err(CoreError::NotFound(format!("pool {id}")));
+                    }
+                    (pool, false)
+                }
+                ImportPool::DefaultOrNew(proposed) => {
+                    let existing = tx.query_row(
+                        &format!("SELECT {POOL_COLS} FROM subscription_pools WHERE space_id = ?1 AND provider = ?2 ORDER BY is_default DESC, name, id LIMIT 1"),
+                        params![space.as_str(), proposed.provider],
+                        pool_from_row,
+                    ).optional().map_err(storage)?;
+                    match existing {
+                        Some(pool) => (pool, false),
+                        None => {
+                            insert_pool_in(&tx, &proposed, &actor)?;
+                            (proposed, true)
+                        }
+                    }
+                }
+            };
+            for mut account in accounts {
+                insert_account_in(&tx, &pool, &mut account, None, &actor)?;
+            }
+            tx.commit().map_err(storage)?;
+            Ok((pool.id, created))
+        }).await
     }
 
     /// Applies `change` to an account. Replacing the secret also clears its saved state.

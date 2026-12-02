@@ -10,6 +10,6 @@ export type WorktreeDiff = { base_commit: string, files: Array<FileChange>,
  */
 patch: string, 
 /**
- * `patch` was cut at the server's size limit.
+ * Server limits omitted part of the file list or unified diff.
  */
 truncated: boolean, };

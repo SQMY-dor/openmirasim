@@ -43,6 +43,21 @@ bash scripts/setup-env.sh
 # bash scripts/setup-env.sh --android
 ```
 
+## 从源码在本机运行
+
+从仓库根目录安装前端依赖并构建工作台。使用 `package.json` 指定的 pnpm 版本。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+export OM_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/openmirasim"
+OM_BOOTSTRAP_TOKEN_FILE="$OM_DATA_DIR/bootstrap-owner.token" cargo run --locked --bin om-server
+```
+
+浏览器打开 [http://127.0.0.1:4939](http://127.0.0.1:4939)。首次启动会将 Owner 设备令牌写入上面的 `bootstrap-owner.token`，在连接页填入该令牌即可登录。再次启动时使用同一个 `OM_DATA_DIR`，即可继续已有会话。
+
+只体验界面时，安装前端依赖后运行 `pnpm dev:web`，打开终端显示的地址，选择「进入本地 Mock 演示模式」。
+
 ## Linux systemd 服务部署
 
 提供了一键安装与管理脚本 [`scripts/install-systemd.sh`](scripts/install-systemd.sh)，支持从发布包离线安装、从 GitHub Releases 自动下载并校验 SHA-256 安装，或从本地源码构建安装：

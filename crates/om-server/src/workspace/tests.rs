@@ -1,3 +1,6 @@
+#[path = "../../tests/support/symlink.rs"]
+mod symlink;
+
 use super::*;
 use std::process::Command;
 
@@ -197,11 +200,12 @@ async fn read_file_rejects_escapes() {
     assert_eq!(f.mgr.read_file(&a, "README.md").await.unwrap(), b"hello\n");
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret"), "s").unwrap();
-    std::os::unix::fs::symlink(outside.path().join("secret"), pa.join("link")).unwrap();
+    if symlink::file_link(&outside.path().join("secret"), &pa.join("link")) {
+        assert!(f.mgr.read_file(&a, "link").await.is_err());
+    }
     for bad in [
         "../repo/README.md",
         "/etc/passwd",
-        "link",
         "",
         "a/../README.md",
         ".git",
@@ -498,6 +502,7 @@ async fn removal_works_after_the_agent_wrecks_its_repository() {
     assert!(!gd.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reads_and_diffs_never_follow_links_or_block_on_fifos() {
     let f = fx().await;
@@ -531,6 +536,119 @@ async fn reads_and_diffs_never_follow_links_or_block_on_fifos() {
         .expect("diff must not block on a FIFO")
         .unwrap();
     assert!(!d.patch.contains("pipe"));
+}
+
+#[tokio::test]
+async fn capped_git_paths_require_a_nul_terminator() {
+    let dir = tempfile::tempdir().unwrap();
+    sh_git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("app"), b"").unwrap();
+    std::fs::write(dir.path().join("apple"), b"").unwrap();
+    let git = Git::at(Path::new("git"), dir.path());
+    let args = ["ls-files", "-z", "--others"];
+
+    // The start of the second path happens to be a real filename too.
+    let (raw, truncated) = git.run_capped("ls-files", args, 7, &[]).await.unwrap();
+    assert!(truncated);
+    assert_eq!(raw, b"app\0app");
+    assert_eq!(split_z(&raw).collect::<Vec<_>>(), ["app"]);
+
+    let (raw, truncated) = git.run_capped("ls-files", args, 10, &[]).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(split_z(&raw).collect::<Vec<_>>(), ["app", "apple"]);
+}
+
+#[tokio::test]
+async fn untracked_entry_limit_marks_only_incomplete_diffs() {
+    let mut f = fx().await;
+    Arc::make_mut(&mut f.mgr.config).max_entries = 1;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let root = Path::new(&info.path);
+    std::fs::write(root.join("first.txt"), "first line\n").unwrap();
+    let full = f.mgr.diff(&sid).await.unwrap();
+    assert!(!full.truncated);
+    assert_eq!(full.files.len(), 1);
+    assert_eq!(full.files[0].path, "first.txt");
+    assert!(full.patch.contains("+first line"));
+
+    std::fs::write(root.join("second.txt"), "second line\n").unwrap();
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    assert_eq!(partial.files, full.files);
+    assert_eq!(partial.patch, full.patch);
+}
+
+#[tokio::test]
+async fn large_untracked_binary_leaves_room_for_later_patches() {
+    let mut f = fx().await;
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = 512;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let root = Path::new(&info.path);
+    std::fs::write(root.join("a.bin"), [0; 1024]).unwrap();
+    std::fs::write(root.join("b.txt"), "after binary\n").unwrap();
+
+    let diff = f.mgr.diff(&sid).await.unwrap();
+    assert!(
+        diff.patch
+            .contains("Binary files /dev/null and b/a.bin differ")
+    );
+    assert!(diff.patch.contains("+after binary\n"));
+    assert!(!diff.truncated);
+
+    std::fs::write(root.join("b.txt"), "long line\n".repeat(128)).unwrap();
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    assert!(partial.patch.contains("+long line\n"));
+    assert_eq!(partial.patch.len(), 512);
+}
+
+#[tokio::test]
+async fn patch_byte_limit_preserves_complete_utf8_characters() {
+    let mut f = fx().await;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let path = Path::new(&info.path).join("README.md");
+    std::fs::write(&path, "keep � 字\n").unwrap();
+    let full = f.mgr.diff(&sid).await.unwrap();
+    let start = full.patch.find('字').unwrap();
+    for cap in [start + 1, start + 2, start + 3] {
+        Arc::make_mut(&mut f.mgr.config).max_patch_bytes = cap;
+        let partial = f.mgr.diff(&sid).await.unwrap();
+        assert!(partial.truncated);
+        let expected_end = if cap == start + 3 { cap } else { start };
+        assert_eq!(partial.patch, &full.patch[..expected_end]);
+    }
+
+    // Git emits non-UTF-8 text as bytes too. Replacing each bad byte expands
+    // the returned string, even when the raw Git output fits exactly.
+    let mut invalid = vec![0xff; 16];
+    invalid.push(b'\n');
+    std::fs::write(&path, invalid).unwrap();
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = 4096;
+    let full = f.mgr.diff(&sid).await.unwrap();
+    assert!(!full.truncated);
+    let start = full.patch.find('�').unwrap();
+    assert_eq!(&full.patch[start..], format!("{}\n", "�".repeat(16)));
+    let raw_len = start + 16 + 1;
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = raw_len;
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    // The final 17 bytes fit five complete replacement characters.
+    assert_eq!(partial.patch, &full.patch[..start + 15]);
 }
 
 #[tokio::test]
@@ -630,6 +748,7 @@ async fn sandboxed_agent_cannot_reach_the_repository_git_dir() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn diff_and_list_files_do_not_follow_intermediate_dir_symlinks() {
     let f = fx().await;

@@ -1,12 +1,11 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
 import { Download, Play, RotateCcw, Square, Terminal as TermIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
 import type { SessionId } from "../protocol/types";
 
-interface TerminalViewProps {
+export interface TerminalViewProps {
   sessionId: SessionId;
   client: OpenMirasimClient;
   theme: "dark" | "light";

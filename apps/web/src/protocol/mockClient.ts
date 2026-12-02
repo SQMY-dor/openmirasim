@@ -1044,21 +1044,12 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
       sessionId,
       getLastSeq,
       handlers,
-      paused: false,
+      paused: true,
     };
     this.listeners.add(entry);
 
     handlers.onStateChange("catching_up", null);
-    void this.fetchEvents(sessionId, getLastSeq()).then((missed) => {
-      if (!this.listeners.has(entry)) return;
-      const headSeq =
-        this.store.sessions.find((s) => s.id === sessionId)?.head_seq ?? 0;
-      handlers.onHeadSeq?.(headSeq);
-      for (const ev of missed) {
-        handlers.onEvent(ev);
-      }
-      handlers.onStateChange("connected", null);
-    });
+    queueMicrotask(() => this.replayEvents(entry));
 
     return {
       close: () => {
@@ -1066,6 +1057,26 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
         handlers.onStateChange("disconnected", null);
       },
     };
+  }
+
+  private replayEvents(entry: ListenerEntry) {
+    if (!this.listeners.has(entry)) return;
+    const { sessionId, handlers } = entry;
+    this.store = this.loadStore();
+    const cursor = entry.getLastSeq();
+    const events = this.store.eventsBySession[sessionId] ?? [];
+    const first = events.findIndex(event => event.seq > cursor);
+    let index = first < 0 ? events.length : first;
+    handlers.onHeadSeq?.(events.at(-1)?.seq ?? 0);
+    // Handlers can append a new event or unsubscribe during replay.
+    while (this.listeners.has(entry)) {
+      const event = this.store.eventsBySession[sessionId]?.[index++];
+      if (!event) break;
+      handlers.onEvent(event);
+    }
+    if (!this.listeners.has(entry)) return;
+    entry.paused = false;
+    handlers.onStateChange("connected", null);
   }
 
   private mockSchedules: Schedule[] = [];
@@ -1501,7 +1512,7 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
   }
 
   async simulateNetworkDrop(sessionId: SessionId): Promise<void> {
-    const active = [...this.listeners].filter((l) => l.sessionId === sessionId);
+    const active = [...this.listeners].filter((l) => l.sessionId === sessionId && !l.paused);
     for (const l of active) {
       l.paused = true;
       l.handlers.onReconnectAttempt?.(1);
@@ -1544,15 +1555,7 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
       if (!this.listeners.has(l)) continue;
       l.handlers.onResync?.();
       l.handlers.onStateChange("catching_up", null);
-      const missed = await this.fetchEvents(sessionId, l.getLastSeq());
-      for (const ev of missed) {
-        l.handlers.onEvent(ev);
-      }
-      const headSeq =
-        this.store.sessions.find((s) => s.id === sessionId)?.head_seq ?? 0;
-      l.handlers.onHeadSeq?.(headSeq);
-      l.paused = false;
-      l.handlers.onStateChange("connected", null);
+      this.replayEvents(l);
     }
   }
 }

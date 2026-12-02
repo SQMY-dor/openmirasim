@@ -730,10 +730,9 @@ impl Orchestrator {
                 })
                 .await
                 .is_ok()
+                && let Ok(res) = rx.await
             {
-                if let Ok(res) = rx.await {
-                    return res;
-                }
+                return res;
             }
             // The actor exited between the lookup and the send: fall through.
         }

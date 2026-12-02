@@ -639,8 +639,22 @@ async fn goals_and_dispatches_are_announced_and_audited() {
         .unwrap();
     let g = wait_goal_end(&f, &g.id).await;
     assert_eq!(g.status, GoalStatus::Achieved);
-    let seen: Vec<_> = goal_events(&f, &sid)
-        .await
+    // The driver commits the terminal status before publishing and auditing it.
+    let (events, actions) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = goal_events(&f, &sid).await;
+            let actions = audit_actions(&f, g.id.as_str()).await;
+            if events.iter().any(|goal| !goal.status.is_active())
+                && actions.iter().any(|(_, action)| action == "goal.ended")
+            {
+                break (events, actions);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ended goal should be announced and audited");
+    let seen: Vec<_> = events
         .into_iter()
         .map(|g| (g.status, g.turns_used))
         .collect();
@@ -653,7 +667,7 @@ async fn goals_and_dispatches_are_announced_and_audited() {
         ]
     );
     assert_eq!(
-        audit_actions(&f, g.id.as_str()).await,
+        actions,
         vec![
             (Some(f.member.clone()), "goal.set".to_owned()),
             (None, "goal.ended".to_owned())

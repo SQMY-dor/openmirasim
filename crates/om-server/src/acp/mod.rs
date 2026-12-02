@@ -15,3 +15,5 @@ pub use harness::{AcpHarness, AcpHarnessOptions};
 
 /// ACP major protocol version this client implements.
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
+
+pub(crate) const RESUME_CAPABILITY: &str = "resume (session/load)";

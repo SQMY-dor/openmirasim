@@ -4,6 +4,7 @@ import type { OpenMirasimClient } from "../protocol/client";
 import type { SessionProjection } from "../protocol/reducer";
 import { roleCan, type ConnectionState, type Principal, type SessionStatus, type SessionSummary } from "../protocol/types";
 import { Composer } from "./Composer";
+import { sessionDraft } from "./sessionDraft";
 import { subscribeSessionFeed } from "./sessionFeed";
 import { useSessionAccess } from "./SessionSharing";
 import { SessionStream } from "./SessionStream";
@@ -97,7 +98,7 @@ function SessionPane({ client, session, projection, connection, error, retry,
         : <div className="split-pane-message">{ready ? (canPrompt ? "还没有消息，可以发送第一条指令。" : "此会话还没有消息。") : null}</div>}
       {status === "failed" && canPrompt && <div className="split-connection-note"><span>会话运行失败</span>
         <button className="btn btn-sm" disabled={!ready} onClick={() => void perform(canWrite, () => client.resumeSession(sessionId))}>恢复会话</button></div>}
-      {canPrompt ? <Composer idPrefix={domId + "-"} textareaLabel={'发给 ' + title} status={status} disabled={!canWrite}
+      {canPrompt ? <Composer draft={sessionDraft(client, sessionId)} idPrefix={domId + "-"} textareaLabel={'发给 ' + title} status={status} disabled={!canWrite}
         queue={projection?.queue ?? []} queuePaused={projection?.queuePaused ?? false}
         onSend={(text, mode) => perform(canWrite, () => client.submitPrompt(sessionId, text, mode))}
         onCancel={async () => { await perform(canWrite, () => client.cancelSession(sessionId)); }}

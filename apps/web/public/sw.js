@@ -1,16 +1,32 @@
 /* OpenMirasim PWA Service Worker (W2-4): offline shell fallback + interactive Approval Web Push */
 
-const CACHE_NAME = "openmirasim-pwa-v1";
-const APP_SHELL = ["/", "/manifest.webmanifest", "/icons/icon.svg"];
+const CACHE_PREFIX = "openmirasim-pwa-";
+const shell = self.OPENMIRASIM_SHELL;
+const CACHE_NAME = shell && CACHE_PREFIX + shell.revision;
+let precaching;
+
+function cacheShell() {
+  if (!precaching) {
+    precaching = (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      // addAll commits the whole shell atomically, including the root document.
+      if (await cache.match("/", { ignoreVary: true })) return;
+      const signal = typeof AbortSignal !== "undefined" ? AbortSignal.timeout?.(30_000) : undefined;
+      const requests = Object.entries(shell.files).map(([url, integrity]) =>
+        new Request(url, signal ? { cache: "reload", integrity, signal } : { cache: "reload", integrity })
+      );
+      await cache.addAll(requests);
+    })().finally(() => { precaching = undefined; });
+  }
+  return precaching;
+}
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
-      .catch(() => undefined)
-      .then(() => self.skipWaiting())
-  );
+  if (!shell) return;
+  // On an update, keep the active worker if the replacement shell fails. A
+  // first install can already serve push notifications while offline setup waits.
+  const updating = Boolean(self.registration.active);
+  event.waitUntil(cacheShell().catch(error => { if (updating) throw error; }));
 });
 
 self.addEventListener("activate", (event) => {
@@ -20,10 +36,11 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE_NAME)
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
             .map((k) => caches.delete(k))
         )
       )
+      .catch(() => undefined)
       .then(() => self.clients.claim())
   );
 });
@@ -36,7 +53,7 @@ function asBoundedString(value, fallback, maxLen = 256) {
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  if (req.method !== "GET") return;
+  if (!shell || req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) {
     return;
@@ -45,23 +62,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (req.mode === "navigate") {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const contentType = (res.headers.get("content-type") || "").toLowerCase();
-          if (res.ok && res.type === "basic" && contentType.includes("text/html")) {
-            const copy = res.clone();
-            caches
-              .open(CACHE_NAME)
-              .then((cache) => cache.put("/", copy))
-              .catch(() => undefined);
-          }
-          return res;
-        })
-        .catch(() =>
-          caches.match("/").then((cached) => cached || Response.error())
-        )
-    );
+    const online = fetch(req);
+    event.waitUntil(online.then(response => {
+      if (response.ok) return cacheShell();
+    }).catch(() => undefined));
+    event.respondWith(online.catch(async () =>
+      (await caches.match("/", { cacheName: CACHE_NAME, ignoreVary: true }).catch(() => undefined)) || Response.error()
+    ));
+  } else if (!url.search && url.pathname !== "/" && Object.hasOwn(shell.files, url.pathname)) {
+    // The browser can add Origin to module requests after HTML navigation. These
+    // allowlisted files were integrity-checked and have one representation.
+    event.respondWith(caches.match(req, { cacheName: CACHE_NAME, ignoreVary: true })
+      .catch(() => undefined)
+      .then(cached => cached || fetch(req)));
   }
 });
 

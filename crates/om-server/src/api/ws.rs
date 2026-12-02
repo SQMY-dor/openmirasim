@@ -21,7 +21,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::task::JoinHandle;
 
 /// Current `/ws/events` protocol version.
@@ -33,6 +33,9 @@ const WS_EVENT_QUEUE_CAPACITY: usize = 256;
 /// Bounded per-connection outbound buffer for control frames (`Welcome`, `Subscribed`,
 /// `Resync`, `Error`, `Pong`).
 const WS_CONTROL_QUEUE_CAPACITY: usize = 64;
+
+/// How long a full outbound queue may stall a producer before the client must recover.
+const WS_QUEUE_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum inbound JSON control frame size accepted on `/ws/events` (64 KiB).
 const MAX_EVENTS_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -104,9 +107,7 @@ pub async fn ws_events_handler(
 }
 
 async fn send_control(tx: &mpsc::Sender<ServerMessage>, msg: ServerMessage) -> bool {
-    tokio::time::timeout(Duration::from_secs(2), tx.send(msg))
-        .await
-        .is_ok_and(|r| r.is_ok())
+    tx.send_timeout(msg, WS_QUEUE_STALL_TIMEOUT).await.is_ok()
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mut principal: Principal) {
@@ -340,14 +341,20 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mut princ
                                     loop {
                                         match sub.next().await {
                                             Ok(Some(event)) => {
-                                                match ev_tx.try_send(ServerMessage::Event {
+                                                // A single SQLite replay page can exceed the queue
+                                                // capacity. Let the writer drain healthy connections.
+                                                let frame = ServerMessage::Event {
                                                     event: Box::new(event),
-                                                }) {
+                                                };
+                                                match ev_tx
+                                                    .send_timeout(frame, WS_QUEUE_STALL_TIMEOUT)
+                                                    .await
+                                                {
                                                     Ok(()) => {}
-                                                    Err(TrySendError::Full(_)) => {
+                                                    Err(SendTimeoutError::Timeout(_)) => {
                                                         tracing::debug!(
                                                             session = %sid,
-                                                            "slow WS subscriber queue full; requesting resync"
+                                                            "WS event queue stalled; requesting resync"
                                                         );
                                                         if !send_control(
                                                             &ct_tx,
@@ -361,7 +368,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mut princ
                                                         }
                                                         break;
                                                     }
-                                                    Err(TrySendError::Closed(_)) => break,
+                                                    Err(SendTimeoutError::Closed(_)) => break,
                                                 }
                                             }
                                             Ok(None) => break,

@@ -9,8 +9,9 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{any, post};
 use base64::Engine as _;
-use om_core::ids::SessionId;
+use om_core::ids::{PoolId, SessionId};
 use om_core::proxy::ProviderKind;
+use om_core::subscription_pool::{ImportSubscriptionsResponse, MAX_ACCOUNTS_PER_POOL};
 use om_server::api::{ApiConfig, AppState, build_router};
 use om_server::auth::Auth;
 use om_server::db::Db;
@@ -128,6 +129,7 @@ fn make_codex_jwt(account_id: &str, plan: &str, exp_secs: i64) -> String {
 
 struct PoolsFx {
     _temp: TempDir,
+    db: Db,
     app: Router,
     proxy: KeyProxy,
     space_id: om_core::ids::SpaceId,
@@ -232,7 +234,7 @@ impl PoolsFx {
         .unwrap();
 
         let orchestrator = Orchestrator::new(
-            db,
+            db.clone(),
             HarnessRegistry::with_phase1_defaults(true),
             OrchestratorConfig {
                 allow_direct_sandbox: true,
@@ -253,6 +255,7 @@ impl PoolsFx {
 
         Self {
             _temp: temp,
+            db,
             app,
             proxy,
             space_id,
@@ -295,6 +298,137 @@ impl PoolsFx {
         let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, json)
     }
+
+    async fn import_batch(&self, pool: Option<&PoolId>, accounts: Value) -> (StatusCode, Value) {
+        self.req(
+            &self.owner_token,
+            "POST",
+            "/api/v1/pools/import",
+            Some(json!({
+                "source": "openai_compatible",
+                "pool_id": pool,
+                "payload": accounts.to_string(),
+            })),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn failed_batch_import_leaves_no_new_pool_or_partial_accounts() {
+    let fx = PoolsFx::new().await;
+    let mut batch = json!([
+        {"label": "first", "api_key": "first-test-key"},
+        {"label": "second", "api_key": "second-test-key", "max_concurrency": 0}
+    ]);
+    let (status, body) = fx.import_batch(None, batch.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(fx.db.list_pools(&fx.space_id).await.unwrap().is_empty());
+
+    let (status, body) = fx
+        .import_batch(None, json!([{"api_key": "existing-test-key"}]))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let seed: ImportSubscriptionsResponse = serde_json::from_value(body).unwrap();
+    assert!(seed.created_pool);
+    let pool = &seed.pool.pool.id;
+    let (status, body) = fx.import_batch(Some(pool), batch.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let stored = fx.db.load_pool(pool).await.unwrap();
+    assert_eq!(stored.accounts.len(), 1);
+    assert_eq!(
+        stored.accounts[0].0.summary.id,
+        seed.imported_account_ids[0]
+    );
+
+    batch[1]["max_concurrency"] = json!(1);
+    let (status, body) = fx.import_batch(Some(pool), batch).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let retried: ImportSubscriptionsResponse = serde_json::from_value(body).unwrap();
+    assert!(!retried.created_pool);
+    assert_eq!(retried.imported_count, 2);
+    let accounts = retried.pool.accounts;
+    assert_eq!(accounts.len(), 3);
+    assert_eq!(accounts[0].account.id, seed.imported_account_ids[0]);
+    assert_eq!(accounts[1].account.label, "first");
+    assert_eq!(accounts[2].account.label, "second");
+    assert_eq!(
+        retried.imported_account_ids,
+        [
+            accounts[1].account.id.clone(),
+            accounts[2].account.id.clone()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn batch_exceeding_remaining_capacity_preserves_the_last_slot() {
+    let fx = PoolsFx::new().await;
+    let seed: Vec<_> = (1..MAX_ACCOUNTS_PER_POOL)
+        .map(|n| json!({"label": format!("account {n}"), "api_key": format!("test-key-{n}")}))
+        .collect();
+    let (status, body) = fx.import_batch(None, json!(seed)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let initial: ImportSubscriptionsResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(initial.imported_count, MAX_ACCOUNTS_PER_POOL - 1);
+    let pool = &initial.pool.pool.id;
+    let (status, body) = fx
+        .import_batch(
+            Some(pool),
+            json!([
+                {"api_key": "overflow-first"}, {"api_key": "overflow-second"}
+            ]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        fx.db.load_pool(pool).await.unwrap().accounts.len(),
+        MAX_ACCOUNTS_PER_POOL - 1
+    );
+    let (status, body) = fx
+        .import_batch(Some(pool), json!([{"api_key": "last-slot"}]))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let last: ImportSubscriptionsResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(last.pool.accounts.len(), MAX_ACCOUNTS_PER_POOL);
+    assert_eq!(last.imported_count, 1);
+}
+
+#[tokio::test]
+async fn concurrent_imports_share_one_default_pool_and_return_their_own_ids() {
+    let fx = PoolsFx::new().await;
+    let (left, right) = tokio::join!(
+        fx.import_batch(None, json!([{"label": "left", "api_key": "left-test-key"}])),
+        fx.import_batch(
+            None,
+            json!([{"label": "right", "api_key": "right-test-key"}])
+        )
+    );
+    let mut responses = Vec::new();
+    for (label, (status, body)) in [("left", left), ("right", right)] {
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let result: ImportSubscriptionsResponse = serde_json::from_value(body).unwrap();
+        let account = result
+            .pool
+            .accounts
+            .iter()
+            .find(|a| a.account.label == label)
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(
+            result.imported_account_ids.as_slice(),
+            std::slice::from_ref(&account.account.id)
+        );
+        responses.push(result);
+    }
+    assert_ne!(responses[0].created_pool, responses[1].created_pool);
+    assert_eq!(responses[0].pool.pool.id, responses[1].pool.pool.id);
+    let pools = fx.db.list_pools(&fx.space_id).await.unwrap();
+    assert_eq!(pools.len(), 1);
+    assert_eq!(
+        fx.db.load_pool(&pools[0].id).await.unwrap().accounts.len(),
+        2
+    );
 }
 
 #[tokio::test]

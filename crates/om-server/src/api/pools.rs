@@ -5,7 +5,7 @@
 //! (`Owner` or `Admin`) and never return raw secrets.
 
 use super::{ApiResult, GatewayState, HttpApiError};
-use crate::db::Authorize;
+use crate::db::{Authorize, ImportPool};
 use crate::proxy::pool::{PoolRouter, extract_jwt_metadata};
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
@@ -360,56 +360,35 @@ async fn import_subscriptions(
         }
     }
 
-    let (pool_id, created_pool) = if let Some(pid) = req.pool_id.clone() {
-        (pid, false)
-    } else {
-        let existing = router.list(&p.space_id);
-        let found = existing
-            .iter()
-            .find(|d| d.pool.provider == target_provider && d.pool.is_default)
-            .or_else(|| existing.iter().find(|d| d.pool.provider == target_provider));
-        if let Some(d) = found {
-            (d.pool.id.clone(), false)
-        } else {
-            let default_name = req
+    let target = match req.pool_id {
+        Some(id) => ImportPool::Existing(id),
+        None => {
+            let name = req
                 .pool_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(truncate_label)
                 .unwrap_or_else(|| default_pool_name_for(&target_provider));
-            let created = router
-                .create_pool(
-                    &p.space_id,
-                    CreatePoolRequest {
-                        name: default_name,
-                        provider: target_provider.clone(),
-                        strategy: None,
-                        drain_threshold_pct: None,
-                        sticky_ttl_secs: None,
-                        rate_limit_placement: None,
-                        session_affinity: None,
-                        fallback_pool_id: None,
-                        make_default: Some(true),
-                    },
-                    pool_auth(&p),
-                )
-                .await?;
-            (created.pool.id, true)
+            ImportPool::DefaultOrNew(router.prepare_pool(
+                &p.space_id,
+                CreatePoolRequest {
+                    name,
+                    provider: target_provider,
+                    strategy: None,
+                    drain_threshold_pct: None,
+                    sticky_ttl_secs: None,
+                    rate_limit_placement: None,
+                    session_affinity: None,
+                    fallback_pool_id: None,
+                    make_default: Some(true),
+                },
+            )?)
         }
     };
-
-    let before_ids: std::collections::HashSet<PoolAccountId> = router
-        .detail(&p.space_id, &pool_id)?
-        .accounts
+    let accounts = parsed
         .into_iter()
-        .map(|a| a.account.id)
-        .collect();
-
-    let mut latest_detail = router.detail(&p.space_id, &pool_id)?;
-    let mut imported_account_ids = Vec::with_capacity(parsed.len());
-    for item in parsed {
-        let add = AddPoolAccountRequest {
+        .map(|item| AddPoolAccountRequest {
             label: item.label,
             kind: item.kind,
             api_key: item.api_key,
@@ -424,20 +403,16 @@ async fn import_subscriptions(
                 .or_else(|| req.egress_proxy_url.clone()),
             max_concurrency: item.max_concurrency.or(req.max_concurrency),
             soft_limit_requests_5h: item.soft_limit_requests_5h.or(req.soft_limit_requests_5h),
-        };
-        latest_detail = router.add_account(&pool_id, add, pool_auth(&p)).await?;
-        if let Some(added) = latest_detail.accounts.iter().rev().find(|a| {
-            !before_ids.contains(&a.account.id) && !imported_account_ids.contains(&a.account.id)
-        }) {
-            imported_account_ids.push(added.account.id.clone());
-        }
-    }
-
+        })
+        .collect();
+    let (detail, created_pool, imported_account_ids) = router
+        .import_accounts(&p.space_id, target, accounts, pool_auth(&p))
+        .await?;
     let _ = gw.team.touch_space(&p.space_id).await;
     Ok((
         StatusCode::CREATED,
         Json(ImportSubscriptionsResponse {
-            pool: latest_detail,
+            pool: detail,
             created_pool,
             imported_count: imported_account_ids.len(),
             imported_account_ids,
@@ -607,12 +582,13 @@ fn scan_claude_dir(dir: &FsPath, out: &mut Vec<DetectedHostSubscription>) {
 
 fn scan_codex_dir(dir: &FsPath, out: &mut Vec<DetectedHostSubscription>) {
     let auth_path = dir.join("auth.json");
-    let config_base_url = std::fs::read_to_string(dir.join("config.toml"))
-        .ok()
-        .and_then(|raw| extract_codex_toml_base_url(&raw));
+    let config_base_url = codex_api_key_base_url(dir);
     if let Ok(raw) = std::fs::read_to_string(&auth_path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
         && let Some((acc, plan)) = parse_codex_auth_json(&val, config_base_url.as_deref(), None)
+        // OAuth accounts always use the Codex OAuth backend. Only file-backed API keys
+        // need an inference endpoint resolved from the host configuration.
+        && (config_base_url.is_some() || acc.kind == PoolAccountKind::CodexOauth)
     {
         let origin = auth_path.to_string_lossy().into_owned();
         out.push(DetectedHostSubscription {
@@ -636,47 +612,56 @@ fn scan_codex_dir(dir: &FsPath, out: &mut Vec<DetectedHostSubscription>) {
     }
 }
 
-/// Extracts `base_url = "..."` from a Codex `config.toml` (honoring `model_provider = "..."` when present).
-fn extract_codex_toml_base_url(toml_text: &str) -> Option<String> {
-    let mut active_provider: Option<String> = None;
-    let mut section = String::new();
-    let mut provider_urls: HashMap<String, String> = HashMap::new();
-    let mut top_url: Option<String> = None;
+/// Resolves the inference destination that uses the API key stored in auth.json.
+/// Only the default launch configuration is known during a host scan.
+fn codex_api_key_base_url(dir: &FsPath) -> Option<String> {
+    #[derive(serde::Deserialize, Default)]
+    struct CodexConfig {
+        model_provider: Option<String>,
+        openai_base_url: Option<String>,
+        profile: Option<String>,
+        #[serde(default)]
+        model_providers: HashMap<String, toml::Table>,
+    }
 
-    for raw_line in toml_text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = hdr.trim().to_owned();
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-        if val.is_empty() {
-            continue;
-        }
-        if section.is_empty() && key == "model_provider" {
-            active_provider = Some(val.to_owned());
-        } else if key == "base_url" {
-            if let Some(prov) = section.strip_prefix("model_providers.") {
-                provider_urls.insert(prov.trim().trim_matches('"').to_owned(), val.to_owned());
-            } else if section.is_empty() {
-                top_url = Some(val.to_owned());
+    let config: CodexConfig = match std::fs::read_to_string(dir.join("config.toml")) {
+        Ok(raw) => toml::from_str(&raw).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CodexConfig::default(),
+        Err(_) => return None,
+    };
+    // An explicit legacy profile changes the effective settings on older clients.
+    if config.profile.is_some() {
+        return None;
+    }
+    let id = config.model_provider.as_deref().unwrap_or("openai");
+    match id {
+        "openai" => Some(
+            config
+                .openai_base_url
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+        ),
+        // These built-in providers have their own authentication and routing.
+        "amazon-bedrock" | "amazon-bedrock-runtime" | "gcp" | "ollama" | "lmstudio" => None,
+        _ => {
+            let provider = config.model_providers.get(id)?;
+            if provider.get("requires_openai_auth")?.as_bool() != Some(true)
+                || [
+                    "env_key",
+                    "experimental_bearer_token",
+                    "auth",
+                    "aws",
+                    "gateway_oauth",
+                ]
+                .iter()
+                .any(|key| provider.contains_key(*key))
+            {
+                return None;
             }
+            let url = provider.get("base_url")?.as_str()?.trim();
+            (!url.is_empty()).then(|| url.to_owned())
         }
     }
-
-    if let Some(prov) = active_provider
-        && let Some(url) = provider_urls.get(&prov)
-    {
-        return Some(url.clone());
-    }
-    top_url.or_else(|| provider_urls.into_values().next())
 }
 
 fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
@@ -1556,4 +1541,80 @@ fn parse_text_payload(
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_codex_key(dir: &FsPath, config: Option<&str>) -> Option<HostSubscriptionCandidate> {
+        std::fs::write(dir.join("auth.json"), r#"{"OPENAI_API_KEY":"test-key"}"#).unwrap();
+        if let Some(config) = config {
+            std::fs::write(dir.join("config.toml"), config).unwrap();
+        }
+        let mut found = Vec::new();
+        scan_codex_dir(dir, &mut found);
+        found.pop().map(|candidate| candidate.public)
+    }
+
+    #[test]
+    fn host_codex_key_uses_only_the_selected_provider() {
+        let defaults = tempfile::tempdir().unwrap();
+        let key = host_codex_key(defaults.path(), None).unwrap();
+        assert_eq!(key.kind, PoolAccountKind::ApiKey);
+
+        let providers = r#"
+            [model_providers.standby]
+            base_url = "https://standby.example.test/v1"
+            requires_openai_auth = true
+            [model_providers."work.relay"]
+            base_url = "https://work.example.test/v1"
+            requires_openai_auth = true
+        "#;
+        let key = host_codex_key(defaults.path(), Some(providers)).unwrap();
+        assert_eq!(key.kind, PoolAccountKind::ApiKey);
+        assert_eq!(key.upstream_base_url, None);
+
+        let config = format!("openai_base_url = 'https://default.example.test/v1'\n{providers}");
+        let key = host_codex_key(defaults.path(), Some(&config)).unwrap();
+        assert_eq!(
+            key.upstream_base_url.as_deref(),
+            Some("https://default.example.test/v1")
+        );
+
+        let config = format!("model_provider = 'work.relay'\n{config}");
+        let key = host_codex_key(defaults.path(), Some(&config)).unwrap();
+        assert_eq!(key.kind, PoolAccountKind::ExternalRelay);
+        assert_eq!(
+            key.upstream_base_url.as_deref(),
+            Some("https://work.example.test/v1")
+        );
+    }
+
+    #[test]
+    fn host_codex_key_skips_unresolved_or_separately_authenticated_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        for config in [
+            "[invalid TOML",
+            "model_provider = 'unknown'\n[model_providers.other]\nbase_url = 'https://unused.example.test'",
+            "profile = 'work'\n[profiles.work]\nmodel_provider = 'custom'",
+            "model_provider = 'custom'\n[model_providers.custom]\nbase_url = 'https://anonymous.example.test'",
+            "model_provider = 'custom'\n[model_providers.custom]\nbase_url = 'https://other.example.test'\nrequires_openai_auth = true\nenv_key = 'PROVIDER_KEY'",
+        ] {
+            assert!(
+                host_codex_key(dir.path(), Some(config)).is_none(),
+                "{config}"
+            );
+        }
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"tokens":{"access_token":"test-access"}}"#,
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        scan_codex_dir(dir.path(), &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].public.kind, PoolAccountKind::CodexOauth);
+        assert_eq!(found[0].public.upstream_base_url, None);
+    }
 }

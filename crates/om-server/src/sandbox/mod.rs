@@ -170,11 +170,12 @@ impl BwrapSandbox {
             };
             let p = path.to_string_lossy().into_owned();
             // Recreate top-level symlinks (merged /usr); bind everything else.
-            if meta.file_type().is_symlink() && path.parent() == Some(Path::new("/")) {
-                if let Ok(target) = std::fs::read_link(path) {
-                    args.extend(["--symlink".into(), target.to_string_lossy().into_owned(), p]);
-                    continue;
-                }
+            if meta.file_type().is_symlink()
+                && path.parent() == Some(Path::new("/"))
+                && let Ok(target) = std::fs::read_link(path)
+            {
+                args.extend(["--symlink".into(), target.to_string_lossy().into_owned(), p]);
+                continue;
             }
             args.extend(["--ro-bind-try".into(), p.clone(), p]);
         }

@@ -22,6 +22,9 @@ test.describe("OpenMirasim Web Workbench — Phase 0 Acceptance", () => {
       "Phase 0 架构核对"
     );
     await expect(page.locator("#sync-status-chip")).toContainText("已同步");
+    const selectedId = () => page.locator(".session-item.selected").getAttribute("data-session-id");
+    const seededSession = (await selectedId())!;
+    const seededTurn = (await page.locator("[data-session-turn-id]").first().getAttribute("data-session-turn-id"))!;
 
     // 2. Create a fresh OpenCode ACP session
     await page.locator("#new-session-btn").click();
@@ -103,6 +106,23 @@ test.describe("OpenMirasim Web Workbench — Phase 0 Acceptance", () => {
       "重连后已通过"
     );
 
+    const session = (await selectedId())!;
+    const firstTurn = (await firstAssistant.getAttribute("data-session-turn-id"))!;
+    const secondTurn = (await secondAssistant.getAttribute("data-session-turn-id"))!;
+    const link = (sid: string, turn: string) => `#/chat/${encodeURIComponent(sid)}?turn=${encodeURIComponent(turn)}`;
+    const focused = page.locator(".turn-assistant.branch-highlight");
+    await page.goto("about:blank");
+    await page.goto("/" + link(session, firstTurn));
+    await expect(focused).toHaveAttribute("data-session-turn-id", firstTurn);
+    await expect(focused).toBeInViewport();
+    for (const [sid, turn] of [[session, secondTurn], [seededSession, seededTurn]]) {
+      await page.evaluate(hash => { location.hash = hash; }, link(sid, turn));
+      await expect(focused).toHaveAttribute("data-session-turn-id", turn);
+      await expect(focused).toBeInViewport();
+    }
+    await page.evaluate(sid => { location.hash = "#/chat/" + sid; }, seededSession);
+    await expect(focused).toHaveCount(0);
+
     expect(consoleErrors).toEqual([]);
   });
 });
@@ -118,6 +138,14 @@ test("split panes keep independent messages, controls and layout across a refres
     await page.locator("#confirm-create-session-btn").click();
     await expect(page.locator("#active-session-title")).toHaveText(title);
   }
+  const composer = page.locator("#prompt-textarea");
+  const sidebar = page.locator("#session-list");
+  await composer.fill("分屏丙还没发送");
+  await sidebar.getByRole("button", { name: /分屏甲/ }).click();
+  await expect(composer).toHaveValue("");
+  await composer.fill("分屏甲还没发送");
+  await sidebar.getByRole("button", { name: /分屏丙/ }).click();
+  await expect(composer).toHaveValue("分屏丙还没发送");
   await page.getByRole("tab", { name: "分屏" }).click();
   const chooser = page.getByRole("combobox", { name: "添加会话到分屏" });
   const pane = (name: string) => page.locator("[data-split-session]").filter({ has: page.getByRole("heading", { name }) });
@@ -125,6 +153,8 @@ test("split panes keep independent messages, controls and layout across a refres
   await expect(pinned).toHaveCount(1);
   await chooser.selectOption({ label: titles[0] });
   const first = pane(titles[0]);
+  await expect(pinned.getByRole("textbox")).toHaveValue("分屏丙还没发送");
+  await expect(first.getByRole("textbox")).toHaveValue("分屏甲还没发送");
   await pinned.getByRole("textbox").fill("暂存的草稿");
   await first.getByRole("textbox").fill("请运行分屏审批检查");
   await first.getByRole("button", { name: "发送", exact: true }).click();
@@ -186,4 +216,30 @@ test("phones get the floating navigation, a chat thread and a floating composer"
   await nav.getByRole("button", { name: "打开会话列表" }).click();
   await expect(page.locator(".sidebar.open")).toBeVisible();
   await page.screenshot({ path: "test-results/mobile-chat.png" });
+});
+
+test("an installed workbench opens in a new offline tab and preserves other applications' caches", async ({ page, context }) => {
+  // Seed another cache on the origin before the workbench registers its worker.
+  await page.goto("/manifest.webmanifest");
+  await page.evaluate(async () => {
+    const cache = await caches.open("another-app");
+    await cache.put("/another-app/marker", new Response("retained"));
+  });
+  await page.goto("/");
+  await expect(page.locator("#connect-heading")).toHaveText("OpenMirasim");
+  const radius = await page.locator(".connect-card").evaluate(card => getComputedStyle(card).borderRadius);
+  expect(radius).not.toBe("0px");
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+  await page.close();
+
+  const offline = await context.newPage();
+  const network = await context.newCDPSession(offline);
+  await network.send("Network.enable");
+  await network.send("Network.setCacheDisabled", { cacheDisabled: true });
+  await context.setOffline(true);
+  await offline.goto("/#/chat");
+  await expect(offline.locator("#connect-heading")).toHaveText("OpenMirasim");
+  await expect(offline.locator(".connect-card")).toHaveCSS("border-radius", radius);
+  expect(await offline.evaluate(async () => (await caches.match("/another-app/marker"))?.text())).toBe("retained");
 });

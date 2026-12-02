@@ -282,11 +282,47 @@ jobs:
             exit 1
           fi
 
+          # Reject incomplete upgrades before replacing the installed server.
+          INCOMPLETE="$WORK/incomplete"
+          mkdir -p "$INCOMPLETE/bin"
+          printf '#!/bin/sh\necho updated\n' > "$INCOMPLETE/bin/om-server"
+          chmod 0755 "$INCOMPLETE/bin/om-server"
+          for companion in gateway gui-bridge; do
+            if sudo bash scripts/install-systemd.sh --from-dir "$INCOMPLETE" \
+                --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --data-dir "$DATA_DIR" \
+                --unit-dir "$UNIT_DIR" --bin-link-dir "$BIN_LINK_DIR" \
+                --with-"$companion" --no-start > "$WORK/incomplete.log" 2>&1; then
+              echo "::error::Accepted an upgrade missing om-$companion"
+              exit 1
+            fi
+            grep -Fq "$INCOMPLETE/bin/om-$companion" "$WORK/incomplete.log"
+            cmp "$PREFIX/bin/om-server" "$BUNDLE/bin/om-server"
+          done
+
+          # A link that resolves only in the bundle cannot serve as the installed index.
+          mkdir -p "$INCOMPLETE/web"
+          printf 'package-only entry\n' > "$INCOMPLETE/entry"
+          ln -s ../entry "$INCOMPLETE/web/index.html"
+          if sudo bash scripts/install-systemd.sh --from-dir "$INCOMPLETE" \
+              --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --data-dir "$DATA_DIR" \
+              --unit-dir "$UNIT_DIR" --bin-link-dir "$BIN_LINK_DIR" \
+              --no-start > "$WORK/incomplete.log" 2>&1; then
+            echo "::error::Accepted an unusable staged Web UI"
+            exit 1
+          fi
+          grep -Fq 'index.html' "$WORK/incomplete.log"
+          cmp "$PREFIX/web/index.html" "$BUNDLE/web/index.html"
+          cmp "$PREFIX/bin/om-server" "$BUNDLE/bin/om-server"
+
           # 5. Re-run with --allow-direct-sandbox: preserve custom server.env entries & test both
           #    in-place replacement (OM_ALLOW_DIRECT_SANDBOX=0 -> 1) and append (OM_ALLOW_DIRECT_SANDBOX_LAN=1)
           printf 'ANTHROPIC_API_KEY="sk-ci-custom-entry"\nOM_ALLOW_DIRECT_SANDBOX=0\n' | sudo tee -a "$CONFIG_DIR/server.env" >/dev/null
+          # This bundle reuses the live web directory; reinstalling must preserve its contents.
+          mkdir "$WORK/reuse"
+          ln -s "$BUNDLE/bin" "$WORK/reuse/bin"
+          ln -s "$PREFIX/web" "$WORK/reuse/web"
           sudo bash scripts/install-systemd.sh \
-            --from-dir "$BUNDLE" \
+            --from-dir "$WORK/reuse" \
             --prefix "$PREFIX" \
             --config-dir "$CONFIG_DIR" \
             --data-dir "$DATA_DIR" \
@@ -295,6 +331,7 @@ jobs:
             --allow-direct-sandbox \
             --no-start
 
+          cmp "$PREFIX/web/index.html" "$BUNDLE/web/index.html"
           sudo grep -Fq 'ANTHROPIC_API_KEY="sk-ci-custom-entry"' "$CONFIG_DIR/server.env"
           sudo grep -Fq 'OM_ALLOW_DIRECT_SANDBOX=1' "$CONFIG_DIR/server.env"
           if sudo grep -Fq 'OM_ALLOW_DIRECT_SANDBOX=0' "$CONFIG_DIR/server.env"; then
@@ -316,6 +353,19 @@ jobs:
             --unit-dir "$UNIT_DIR" \
             --bin-link-dir "$BIN_LINK_DIR" \
             --status
+
+          # An unconfirmed non-interactive purge must leave the entire installation intact.
+          if sudo bash scripts/install-systemd.sh --uninstall --purge \
+              --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --data-dir "$DATA_DIR" \
+              --unit-dir "$UNIT_DIR" --bin-link-dir "$BIN_LINK_DIR" </dev/null; then
+            echo "::error::Unconfirmed purge succeeded"
+            exit 1
+          fi
+          test -f "$UNIT_DIR/openmirasim-server.service"
+          test -x "$PREFIX/bin/om-server"
+          test -L "$BIN_LINK_DIR/om-server"
+          sudo test -f "$CONFIG_DIR/server.env"
+          sudo test -d "$DATA_DIR"
 
           # 7. Verify --uninstall --purge --yes cleans all managed units, symlinks, and directories
           sudo bash scripts/install-systemd.sh \

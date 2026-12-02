@@ -27,6 +27,7 @@ use om_core::auth::{
 use om_core::ids::{MemberId, SpaceId, TokenId};
 use om_core::{CoreError, CoreResult, now_ms};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::time::Duration;
 
 const SECRET_BYTES: usize = 32;
@@ -52,6 +53,29 @@ pub fn generate_secret() -> CoreResult<String> {
 /// The value stored for a secret: lowercase hex SHA-256.
 pub fn hash_secret(secret: &str) -> String {
     hex(&Sha256::digest(secret.as_bytes()))
+}
+
+fn write_bootstrap_file(path: &Path, secret: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg(unix)]
+    let directory = std::fs::File::open(parent);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(secret.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    #[cfg(unix)]
+    if let Err(err) = directory.and_then(|dir| dir.sync_all()) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to sync parent directory after writing bootstrap token file"
+        );
+    }
+    Ok(())
 }
 
 /// Cheap shape check so obviously wrong input never reaches the database.
@@ -99,6 +123,35 @@ impl Auth {
             .bootstrap_owner(space_id, display_name, hash_secret(&secret), label)
             .await?
             .map(|(member, token)| (member, IssuedToken { token, secret })))
+    }
+
+    /// Publish a private token file on first start. A file error rolls back the Owner,
+    /// token hash and audit entry. Later starts leave the destination untouched.
+    /// A crash or SQLite commit failure after publication can leave an unused file
+    /// beside an empty space. Retrying with a fresh path preserves the existing file.
+    pub async fn bootstrap_owner_to_file(
+        &self,
+        space_id: &SpaceId,
+        display_name: &str,
+        label: &str,
+        path: &Path,
+    ) -> CoreResult<Option<MemberRecord>> {
+        let path = path.to_owned();
+        let secret = generate_secret()?;
+        let hash = hash_secret(&secret);
+        let deliver = move || {
+            write_bootstrap_file(&path, &secret).map_err(|err| {
+                CoreError::Storage(format!(
+                    "writing initial Owner token to {}: {err}. Retry with an unused, writable OM_BOOTSTRAP_TOKEN_FILE path.",
+                    path.display()
+                ))
+            })
+        };
+        let result = self
+            .db
+            .bootstrap_owner_with(space_id, display_name, hash, label, deliver)
+            .await?;
+        Ok(result.map(|(owner, _)| owner))
     }
 
     /// Resolves a bearer secret to its principal.

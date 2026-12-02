@@ -142,6 +142,51 @@ async fn connect_ws(addr: SocketAddr) -> WsStream {
 }
 
 #[tokio::test]
+async fn ws_resumes_across_multiple_pages_without_requesting_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, app) = setup_server(dir.path().join("replay.db"), None, 64).await;
+    let db = orch.db();
+    let space = db.ensure_space("default").await.unwrap();
+    let config = SessionConfig {
+        harness_id: "mock".into(),
+        cwd: dir.path().to_string_lossy().into_owned(),
+        workspace_id: None,
+        model: None,
+        sandbox: SandboxMode::Direct,
+        title: None,
+    };
+    let (session, _) = db.create_session(space, config, None).await.unwrap();
+    let events = db
+        .append_events(
+            &session.id,
+            vec![EventPayload::QueuePaused { paused: true }; 1200],
+        )
+        .await
+        .unwrap();
+    let head = events.last().unwrap().seq;
+    let last_seq = 40;
+    let mut ws = connect_ws(spawn_tcp_server(app).await).await;
+    ws_send(
+        &mut ws,
+        &ClientMessage::Subscribe {
+            session_id: session.id.clone(),
+            last_seq,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ws_recv(&mut ws).await,
+        ServerMessage::Subscribed { session_id, head_seq } if session_id == session.id && head_seq == head
+    ));
+    for seq in last_seq + 1..=head {
+        match ws_recv(&mut ws).await {
+            ServerMessage::Event { event } => assert_eq!(event.seq, seq),
+            other => panic!("expected replay event {seq}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn full_rest_ws_approval_and_resume_with_real_fake_acp_agent() {
     let dir = tempfile::tempdir().unwrap();
     let (_orch, app) = setup_server(dir.path().join("acp.db"), None, 64).await;

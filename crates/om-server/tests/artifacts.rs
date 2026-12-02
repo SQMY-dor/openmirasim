@@ -1,3 +1,6 @@
+#[path = "support/symlink.rs"]
+mod symlink;
+
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -15,7 +18,7 @@ use om_server::harness::{HarnessRegistry, MockHarness};
 use om_server::orchestrator::{Orchestrator, OrchestratorConfig};
 use om_server::workspace::{WorkspaceConfig, WorkspaceManager};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -442,16 +445,18 @@ async fn publishes_only_bounded_ordinary_files_and_keeps_server_credentials_out(
         vec![0; MAX_ARTIFACT_BYTES as usize + 1],
     )
     .unwrap();
-    std::os::unix::fs::symlink("report.txt", dir.join("linked.txt")).unwrap();
-    for path in [
+    let mut blocked = vec![
         "../report.txt",
         "/report.txt",
         ".env",
         "secret.txt",
         "local-path.txt",
         "large.bin",
-        "linked.txt",
-    ] {
+    ];
+    if symlink::file_link(Path::new("report.txt"), &dir.join("linked.txt")) {
+        blocked.push("linked.txt");
+    }
+    for path in blocked {
         let failure = call(
             &f.app,
             &f.token,

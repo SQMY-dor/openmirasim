@@ -292,6 +292,19 @@ impl Db {
         token_hash: String,
         label: &str,
     ) -> CoreResult<Option<(MemberRecord, DeviceTokenRecord)>> {
+        self.bootstrap_owner_with(space_id, display_name, token_hash, label, || Ok(()))
+            .await
+    }
+
+    /// If this caller creates the first member, deliver its credential before committing.
+    pub(crate) async fn bootstrap_owner_with(
+        &self,
+        space_id: &SpaceId,
+        display_name: &str,
+        token_hash: String,
+        label: &str,
+        deliver: impl FnOnce() -> CoreResult<()> + Send + 'static,
+    ) -> CoreResult<Option<(MemberRecord, DeviceTokenRecord)>> {
         let (space_id, display_name, label) =
             (space_id.clone(), display_name.to_owned(), label.to_owned());
         self.write(move |conn| {
@@ -317,6 +330,7 @@ impl Db {
                 member.id.as_str(),
                 &serde_json::json!({"role": member.role, "token_id": token.id}),
             )?;
+            deliver()?;
             tx.commit().map_err(storage)?;
             Ok(Some((member, token)))
         })

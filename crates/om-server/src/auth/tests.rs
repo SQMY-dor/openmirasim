@@ -84,6 +84,91 @@ async fn bootstrap_runs_once_and_yields_an_owner() {
 }
 
 #[tokio::test]
+async fn bootstrap_file_failure_rolls_back_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("om.db")).unwrap();
+    let space = db.ensure_space("default").await.unwrap();
+    let auth = Auth::new(db.clone());
+    let occupied = dir.path().join("occupied");
+    std::fs::write(&occupied, "keep").unwrap();
+    for path in [&occupied, &dir.path().join("missing-dir/token")] {
+        assert!(
+            auth.bootstrap_owner_to_file(&space, "Owner", "first", path)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
+    assert!(db.list_members(&space).await.unwrap().is_empty());
+    let persisted = db
+        .read(|c| {
+            let sql = "SELECT (SELECT COUNT(*) FROM device_tokens)
+                        + (SELECT COUNT(*) FROM audit_logs WHERE action = 'member.bootstrapped')";
+            c.query_row(sql, [], |row| row.get::<_, i64>(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0);
+
+    let path = dir.path().join("owner.token");
+    let owner = auth
+        .bootstrap_owner_to_file(&space, "Owner", "first", &path)
+        .await
+        .unwrap()
+        .unwrap();
+    let secret = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        auth.authenticate(&secret).await.unwrap().member_id,
+        owner.id
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        auth.bootstrap_owner_to_file(&space, "Other", "again", &path)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.exists());
+    assert_eq!(db.list_tokens(&owner.id).await.unwrap().len(), 1);
+    assert!(auth.authenticate(&secret).await.is_ok());
+}
+
+#[tokio::test]
+async fn concurrent_bootstrap_publishes_only_the_winning_token_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("om.db");
+    let db = Db::open(&db_path).unwrap();
+    let space = db.ensure_space("default").await.unwrap();
+    let one = Auth::new(db.clone());
+    let two = Auth::new(Db::open(db_path).unwrap());
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let (a, b) = tokio::join!(
+        one.bootstrap_owner_to_file(&space, "One", "first", &first),
+        two.bootstrap_owner_to_file(&space, "Two", "second", &second)
+    );
+    let (owner, file, other) = match (a.unwrap(), b.unwrap()) {
+        (Some(owner), None) => (owner, first, second),
+        (None, Some(owner)) => (owner, second, first),
+        _ => panic!("exactly one startup should create the Owner"),
+    };
+    assert!(!other.exists());
+    assert_eq!(db.list_members(&space).await.unwrap().len(), 1);
+    assert_eq!(db.list_tokens(&owner.id).await.unwrap().len(), 1);
+    let secret = std::fs::read_to_string(file).unwrap();
+    assert_eq!(one.authenticate(&secret).await.unwrap().member_id, owner.id);
+}
+
+#[tokio::test]
 async fn only_the_hash_is_stored() {
     let fx = setup().await;
     let secret = fx.owner_secret.clone();

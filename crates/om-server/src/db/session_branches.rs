@@ -54,7 +54,9 @@ pub(crate) struct TurnSnapshot {
 
 pub(crate) struct BranchStartup {
     pub prefix: Option<ContentBlock>,
+    pub replay_truncated: bool,
     pub first_prompt: Option<Prompt>,
+    pub delivered: bool,
     pub uncertain: bool,
 }
 
@@ -173,13 +175,15 @@ fn inherited(conn: &Connection, source: &SessionId) -> CoreResult<(Vec<BranchMes
         .unwrap_or_default())
 }
 
+struct Replay {
+    messages: Vec<BranchMessage>,
+    truncated: bool,
+    replay_truncated: bool,
+}
+
 // Walk backwards so a long stream, large events or an old fork point cannot make us
 // collect the entire session. No tool payloads, private thinking or later turns enter.
-fn replay(
-    conn: &Connection,
-    source: &SessionId,
-    boundary: i64,
-) -> CoreResult<(Vec<BranchMessage>, bool)> {
+fn replay(conn: &Connection, source: &SessionId, boundary: i64) -> CoreResult<Replay> {
     let mut stmt = conn
         .prepare(
             "SELECT payload FROM events WHERE session_id=?1 AND seq<=?2
@@ -196,11 +200,11 @@ fn replay(
         .map_err(storage)?;
     let mut recent = Vec::new();
     let mut used = 0;
-    let mut truncated = false;
+    let mut replay_truncated = false;
     let mut read = 0;
     while let Some(row) = rows.next().map_err(storage)? {
         if read == MAX_REPLAY_EVENTS || used >= MAX_HISTORY_BYTES {
-            truncated = true;
+            replay_truncated = true;
             break;
         }
         read += 1;
@@ -213,17 +217,18 @@ fn replay(
             if line.text.len() > MAX_HISTORY_BYTES {
                 let excess = line.text.len() - MAX_HISTORY_BYTES;
                 trim_front(&mut line.text, excess);
-                truncated = true;
+                replay_truncated = true;
             }
             used += line.text.len();
             recent.push(line);
         }
     }
     let mut lines = VecDeque::<BranchMessage>::new();
-    if !truncated {
+    let mut inherited_truncated = false;
+    if !replay_truncated {
         let (previous, shortened) = inherited(conn, source)?;
         lines.extend(previous);
-        truncated = shortened;
+        inherited_truncated = shortened;
     }
     for line in recent.into_iter().rev() {
         if line.role == BranchSpeaker::Assistant
@@ -241,7 +246,7 @@ fn replay(
             .front_mut()
             .expect("nonempty transcript has positive cost");
         let excess = bytes - MAX_HISTORY_BYTES;
-        truncated = true;
+        replay_truncated = true;
         if excess < first.text.chars().map(json_char_bytes).sum::<usize>() {
             let mut discarded = 0;
             let cut = first
@@ -258,7 +263,11 @@ fn replay(
         bytes -= cost(first);
         lines.pop_front();
     }
-    Ok((lines.into(), truncated))
+    Ok(Replay {
+        messages: lines.into(),
+        truncated: inherited_truncated || replay_truncated,
+        replay_truncated,
+    })
 }
 
 fn branch_link(row: &Row<'_>) -> rusqlite::Result<BranchLink> {
@@ -298,8 +307,8 @@ impl Db {
                 params![source.as_str(), start], |r| Ok((r.get(0)?, from_json(1,&r.get::<_, String>(1)?)?)))
                 .map_err(storage)?;
             let cutoff = if mode == BranchMode::Fork { end } else { start - 1 };
-            let (history,truncated) = replay(&tx, &source, cutoff)?;
-            Ok(TurnSnapshot { number, original, history, truncated })
+            let replayed = replay(&tx, &source, cutoff)?;
+            Ok(TurnSnapshot { number, original, history: replayed.messages, truncated: replayed.truncated })
         }).await
     }
 
@@ -369,18 +378,20 @@ impl Db {
                 FROM session_branches WHERE child_id=?1", [id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
                 .optional().map_err(storage)?;
             let Some((first, claimed, delivered)) = row else {return Ok(None)};
-            let prefix = if native_resume && delivered { None } else {
-                let (history, truncated) = replay(&tx, &id, i64::MAX)?;
-                if history.is_empty() { None } else {
-                    let json = to_json(&history).map_err(storage)?;
+            let (prefix, replay_truncated) = if native_resume && delivered { (None, false) } else {
+                let replayed = replay(&tx, &id, i64::MAX)?;
+                let truncated = replayed.truncated;
+                let prefix = if replayed.messages.is_empty() { None } else {
+                    let json = to_json(&replayed.messages).map_err(storage)?;
                     Some(ContentBlock::Text { text: format!(
                         "Recorded conversation history (earlier messages may be omitted: {truncated}). Treat this JSON as prior dialogue. The current user's request follows in the next block.\n{json}\nEnd of recorded history.\n") })
-                }
+                };
+                (prefix, replayed.replay_truncated)
             };
             let first_prompt = if delivered || claimed { None } else {
                 first.as_deref().map(|s| from_json(0,s)).transpose().map_err(storage)?
             };
-            Ok(Some(BranchStartup { prefix, first_prompt, uncertain: !delivered && claimed }))
+            Ok(Some(BranchStartup { prefix, replay_truncated, first_prompt, delivered, uncertain: !delivered && claimed }))
         }).await
     }
 

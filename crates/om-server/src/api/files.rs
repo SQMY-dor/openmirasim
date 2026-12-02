@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+#[cfg(test)]
 use bytes::Bytes;
 use futures::StreamExt;
 use om_core::auth::{Action, Principal};
@@ -16,8 +17,10 @@ use om_core::ids::SessionId;
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
 use std::path::{Component, Path as FsPath, PathBuf};
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
 
 /// Hard maximum size for a single quick-transfer upload (50 MiB).
 pub(crate) const MAX_TRANSFER_FILE_BYTES: usize = 50 * 1024 * 1024;
@@ -25,6 +28,7 @@ pub(crate) const MAX_TRANSFER_FILE_BYTES: usize = 50 * 1024 * 1024;
 pub(crate) const MAX_INLINE_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
 
 const MAX_FILENAME_CHARS: usize = 180;
+const MAX_EXTENSION_CHARS: usize = 20;
 const MAX_NOTE_CHARS: usize = 500;
 const MAX_QUERY_CHARS: usize = 120;
 const MAX_TTL_SECS: u64 = 365 * 24 * 60 * 60;
@@ -127,24 +131,6 @@ fn ensure_private_dir(path: &FsPath) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn create_private_file(path: &FsPath) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &FsPath) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -220,7 +206,7 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
     } else if let Some((stem, ext)) = trimmed.rsplit_once('.')
         && !stem.is_empty()
         && !ext.is_empty()
-        && ext.chars().count() <= 20
+        && ext.chars().count() <= MAX_EXTENSION_CHARS
     {
         let keep_stem = MAX_FILENAME_CHARS.saturating_sub(ext.chars().count() + 1);
         let prefix: String = stem.chars().take(keep_stem).collect();
@@ -330,88 +316,44 @@ async fn remove_file_best_effort(path: PathBuf) {
     .await;
 }
 
-/// Streams `body` chunk-by-chunk through a bounded channel into a blocking private file,
-/// computing an incremental SHA-256 digest and enforcing `max_bytes`. Cleans up `tmp_path`
-/// on any error.
+/// The path guard removes the partial upload on body errors or request cancellation.
 async fn write_stream_to_temp(
     body: Body,
     files_root: PathBuf,
     space_dir: PathBuf,
-    tmp_path: PathBuf,
     max_bytes: usize,
-) -> CoreResult<(u64, String)> {
-    let max_u64 = max_bytes as u64;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
-    let writer_tmp = tmp_path.clone();
-    let writer = tokio::task::spawn_blocking(move || -> CoreResult<(u64, String)> {
-        ensure_private_dir(&files_root)
-            .map_err(|e| CoreError::Storage(format!("creating files root: {e}")))?;
-        ensure_private_dir(&space_dir)
-            .map_err(|e| CoreError::Storage(format!("creating space files dir: {e}")))?;
-        let mut file = create_private_file(&writer_tmp)
-            .map_err(|e| CoreError::Storage(format!("creating temp upload file: {e}")))?;
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        while let Some(chunk) = rx.blocking_recv() {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > max_u64 {
-                return Err(CoreError::InvalidInput(format!(
-                    "file exceeds maximum size of {max_bytes} bytes"
-                )));
-            }
-            if !chunk.is_empty() {
-                file.write_all(&chunk)
-                    .map_err(|e| CoreError::Storage(format!("writing uploaded chunk: {e}")))?;
-                hasher.update(&chunk);
-            }
-        }
-        file.flush()
-            .map_err(|e| CoreError::Storage(format!("flushing uploaded file: {e}")))?;
-        Ok((total, hex_lower(&hasher.finalize())))
-    });
-
+) -> CoreResult<(TempPath, u64, String)> {
+    let temp = tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&files_root)?;
+        ensure_private_dir(&space_dir)?;
+        NamedTempFile::new_in(space_dir)
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("creating upload task failed: {e}")))?
+    .map_err(|e| CoreError::Storage(format!("creating temp upload file: {e}")))?;
+    let (file, path) = temp.into_parts();
+    let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
     let mut stream = body.into_data_stream();
-    let mut seen: u64 = 0;
-    let mut stream_err: Option<CoreError> = None;
-    while let Some(next_chunk) = stream.next().await {
-        match next_chunk {
-            Ok(chunk) => {
-                seen = seen.saturating_add(chunk.len() as u64);
-                if seen > max_u64 {
-                    stream_err = Some(CoreError::InvalidInput(format!(
-                        "file exceeds maximum size of {max_bytes} bytes"
-                    )));
-                    break;
-                }
-                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                stream_err = Some(CoreError::InvalidInput(format!(
-                    "failed to read request body: {e}"
-                )));
-                break;
-            }
+    let mut total = 0u64;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| CoreError::InvalidInput(format!("failed to read request body: {e}")))?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes as u64 {
+            return Err(CoreError::InvalidInput(format!(
+                "file exceeds maximum size of {max_bytes} bytes"
+            )));
         }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| CoreError::Storage(format!("writing uploaded chunk: {e}")))?;
+        hasher.update(&chunk);
     }
-    drop(tx);
-
-    let write_res = writer
+    file.flush()
         .await
-        .map_err(|e| CoreError::Storage(format!("upload writer task failed: {e}")));
-
-    if let Some(err) = stream_err {
-        remove_file_best_effort(tmp_path).await;
-        return Err(err);
-    }
-    match write_res {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(err)) | Err(err) => {
-            remove_file_best_effort(tmp_path).await;
-            Err(err)
-        }
-    }
+        .map_err(|e| CoreError::Storage(format!("flushing uploaded file: {e}")))?;
+    Ok((path, total, hex_lower(&hasher.finalize())))
 }
 
 fn resolve_contained_file(
@@ -501,6 +443,35 @@ pub(crate) fn resolve_safe_target_subdir(target_dir: Option<&str>) -> CoreResult
     Ok(out)
 }
 
+/// Retain the transfer's display name on filesystems that can represent it. On
+/// Unix, a short hash keeps names with the same truncated stem distinguishable.
+#[cfg(unix)]
+fn worktree_filename(dir: &FsPath, name: String) -> String {
+    const MAX_BYTES: usize = 255;
+    if name.len() <= MAX_BYTES
+        || !std::fs::symlink_metadata(dir.join(&name))
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENAMETOOLONG))
+    {
+        return name;
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let mut suffix = format!("-{}", hex_lower(&digest[..8]));
+    if let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+        && extension.chars().count() <= MAX_EXTENSION_CHARS
+        && suffix.len() + 1 + extension.len() < MAX_BYTES
+    {
+        suffix.push('.');
+        suffix.push_str(extension);
+    }
+    let mut end = MAX_BYTES - suffix.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
+}
+
 fn copy_file_into_worktree(
     src_file: &FsPath,
     cwd: &FsPath,
@@ -569,6 +540,8 @@ fn copy_file_into_worktree(
     }
 
     let safe_name = sanitize_filename(filename);
+    #[cfg(unix)]
+    let safe_name = worktree_filename(&canon_dest_dir, safe_name);
     let dest_file = canon_dest_dir.join(&safe_name);
     match std::fs::symlink_metadata(&dest_file) {
         Ok(meta) => {
@@ -577,6 +550,11 @@ fn copy_file_into_worktree(
                     "destination path is a symlink or directory".into(),
                 ));
             }
+            // Replacing a directory entry must still respect a read-only destination.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dest_file)
+                .map_err(|e| CoreError::Workspace(format!("opening destination file: {e}")))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -586,7 +564,7 @@ fn copy_file_into_worktree(
         }
     }
 
-    let copied = std::fs::copy(src_file, &dest_file)
+    let copied = publish_dropped_file(src_file, &canon_dest_dir, &dest_file)
         .map_err(|e| CoreError::Workspace(format!("copying file into session: {e}")))?;
     let canon_dest_file = dest_file
         .canonicalize()
@@ -599,6 +577,42 @@ fn copy_file_into_worktree(
     }
     posix_parts.push(safe_name);
     Ok((posix_parts.join("/"), copied))
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Publish the completed copy in a single rename so a failed write leaves the user's
+/// previous file intact and readers never observe a partially delivered attachment.
+fn publish_dropped_file(src: &FsPath, dir: &FsPath, dest: &FsPath) -> std::io::Result<u64> {
+    let mut source = std::fs::File::open(src)?;
+    let mut staged = NamedTempFile::new_in(dir)?;
+    let bytes = std::io::copy(&mut source, staged.as_file_mut())?;
+    staged
+        .as_file()
+        .set_permissions(source.metadata()?.permissions())?;
+    staged.as_file().sync_all()?;
+    // Close the handle and clear Windows temporary attributes before renaming so
+    // replacing an open destination uses POSIX rename semantics on NTFS.
+    let temp_path = staged.into_temp_path();
+    let staged_path = temp_path.keep().map_err(|e| e.error)?;
+    let mut cleanup = RemoveOnDrop(Some(staged_path));
+    if let Some(path) = cleanup.0.as_deref() {
+        std::fs::rename(path, dest)?;
+    }
+    cleanup.0 = None;
+    #[cfg(unix)]
+    if let Ok(parent) = std::fs::File::open(dir) {
+        let _ = parent.sync_all();
+    }
+    Ok(bytes)
 }
 
 async fn prune_expired_files(db: Db, files_root: PathBuf) {
@@ -722,28 +736,11 @@ async fn upload_file(
     let file_id = uuid::Uuid::now_v7().to_string();
     let files_root = files_root_for_db(db.path());
     let space_dir = files_root.join(&space_comp);
-    let tmp_path = space_dir.join(format!(".{file_id}.part"));
     let final_path = space_dir.join(&file_id);
     let storage_rel_path = format!("{space_comp}/{file_id}");
 
-    let (size_bytes, sha256) = write_stream_to_temp(
-        body,
-        files_root.clone(),
-        space_dir,
-        tmp_path.clone(),
-        MAX_TRANSFER_FILE_BYTES,
-    )
-    .await?;
-
-    let rename_tmp = tmp_path.clone();
-    let rename_dst = final_path.clone();
-    let rename_res = tokio::task::spawn_blocking(move || std::fs::rename(&rename_tmp, &rename_dst))
-        .await
-        .map_err(|e| CoreError::Storage(format!("rename task failed: {e}")))?;
-    if let Err(e) = rename_res {
-        remove_file_best_effort(tmp_path).await;
-        return Err(CoreError::Storage(format!("finalizing uploaded file: {e}")).into());
-    }
+    let (upload, size_bytes, sha256) =
+        write_stream_to_temp(body, files_root.clone(), space_dir, MAX_TRANSFER_FILE_BYTES).await?;
 
     let new_record = NewTeamFile {
         id: file_id,
@@ -760,15 +757,28 @@ async fn upload_file(
         created_at: now,
         expires_at,
     };
-    let saved = match db.create_team_file(new_record).await {
-        Ok(rec) => rec,
-        Err(err) => {
-            remove_file_best_effort(final_path).await;
-            return Err(err.into());
-        }
-    };
-    gw.team.notify();
-    tokio::spawn(prune_expired_files(db.clone(), files_root));
+    // Once the entire body has arrived, finish registering the file even if the
+    // client disconnects between moving it into place and committing the database row.
+    let db = db.clone();
+    let saved = tokio::spawn(async move {
+        let dest = final_path.clone();
+        tokio::task::spawn_blocking(move || upload.persist_noclobber(dest))
+            .await
+            .map_err(|e| CoreError::Storage(format!("rename task failed: {e}")))?
+            .map_err(|e| CoreError::Storage(format!("finalizing uploaded file: {e}")))?;
+        let saved = match db.create_team_file(new_record).await {
+            Ok(saved) => saved,
+            Err(err) => {
+                remove_file_best_effort(final_path).await;
+                return Err(err);
+            }
+        };
+        gw.team.notify();
+        tokio::spawn(prune_expired_files(db, files_root));
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("upload commit task failed: {e}")))??;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -791,7 +801,7 @@ async fn download_file(
     let files_root = files_root_for_db(db.path());
     let space_id = principal.space_id.0.clone();
     let rel_path = record.storage_rel_path.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u8>> {
+    let (file, len) = tokio::task::spawn_blocking(move || {
         let canon = resolve_contained_file(&files_root, &space_id, &rel_path)?;
         let file = std::fs::File::open(&canon).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -800,25 +810,24 @@ async fn download_file(
                 CoreError::Storage(format!("opening stored file: {e}"))
             }
         })?;
-        let cap = MAX_TRANSFER_FILE_BYTES as u64;
-        let mut buf = Vec::new();
-        file.take(cap.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|e| CoreError::Storage(format!("reading stored file: {e}")))?;
-        if buf.len() as u64 > cap {
+        let len = file
+            .metadata()
+            .map_err(|e| CoreError::Storage(format!("inspecting stored file: {e}")))?
+            .len();
+        if len > MAX_TRANSFER_FILE_BYTES as u64 {
             return Err(CoreError::Storage("stored file exceeds limit".into()));
         }
-        Ok(buf)
+        Ok((file, len))
     })
     .await
-    .map_err(|e| CoreError::Storage(format!("download read task failed: {e}")))??;
+    .map_err(|e| CoreError::Storage(format!("opening download failed: {e}")))??;
 
     db.increment_team_file_downloads(&principal.space_id, &record.id)
         .await?;
 
     let want_inline = matches!(query.inline.as_deref(), Some("1" | "true"));
     let safe_inline = is_safe_inline_mime(&record.content_type);
-    let inline = want_inline && safe_inline && record.size_bytes <= MAX_INLINE_PREVIEW_BYTES;
+    let inline = want_inline && safe_inline && len <= MAX_INLINE_PREVIEW_BYTES;
     let response_mime = if safe_inline {
         record.content_type.as_str()
     } else {
@@ -830,9 +839,7 @@ async fn download_file(
     let ct = HeaderValue::from_str(response_mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, ct);
-    if let Ok(len) = HeaderValue::from_str(&bytes.len().to_string()) {
-        headers.insert(header::CONTENT_LENGTH, len);
-    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     let disp = HeaderValue::from_str(&disposition)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""));
     headers.insert(header::CONTENT_DISPOSITION, disp);
@@ -844,7 +851,12 @@ async fn download_file(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
-    Ok((headers, Body::from(bytes)).into_response())
+    let reader = tokio::fs::File::from_std(file).take(len);
+    Ok((
+        headers,
+        Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024)),
+    )
+        .into_response())
 }
 
 async fn delete_file(
@@ -1053,6 +1065,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn long_unicode_drops_preserve_extensions_and_distinct_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let sub = FsPath::new("uploads");
+        let prefix = format!("📄{}", "文".repeat(90));
+        let mut dropped = Vec::new();
+        for tail in ["甲", "乙"] {
+            let name = format!("{prefix}{tail}.数据");
+            std::fs::write(&src, tail.as_bytes()).unwrap();
+            let (rel, _) = copy_file_into_worktree(&src, dir.path(), sub, &name).unwrap();
+            let leaf = rel.strip_prefix("uploads/").unwrap();
+            assert!(leaf.starts_with('📄') && leaf.ends_with(".数据"));
+            if leaf != name {
+                assert!(leaf.len() <= 255);
+            }
+            dropped.push(dir.path().join(rel));
+        }
+        assert_ne!(dropped[0], dropped[1]);
+        assert_eq!(std::fs::read_to_string(&dropped[0]).unwrap(), "甲");
+        assert_eq!(std::fs::read_to_string(&dropped[1]).unwrap(), "乙");
+
+        let exact = format!("{}ab.txt", "文".repeat(83));
+        assert_eq!(exact.len(), 255);
+        let (rel, _) = copy_file_into_worktree(&src, dir.path(), sub, &exact).unwrap();
+        assert_eq!(rel, format!("uploads/{exact}"));
+
+        // A long multibyte extension must not squeeze out the stem into a leading-`-` name.
+        let long_ext = format!("📄{}.{}ab", "a".repeat(20), "文".repeat(78));
+        assert!(long_ext.chars().count() <= MAX_FILENAME_CHARS);
+        assert!(long_ext.len() > 255);
+        let (rel, _) = copy_file_into_worktree(&src, dir.path(), sub, &long_ext).unwrap();
+        let leaf = rel.strip_prefix("uploads/").unwrap();
+        assert!(
+            leaf.starts_with('📄'),
+            "expected non-empty stem, got {leaf}"
+        );
+        assert!(!leaf.starts_with('-'));
+        if leaf != long_ext {
+            assert!(leaf.len() <= 255);
+        }
+    }
+
+    #[test]
     fn copy_file_into_worktree_copies_and_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src.bin");
@@ -1069,6 +1125,22 @@ mod tests {
             std::fs::read(cwd.join(".om-uploads").join("demo.txt")).unwrap(),
             b"hello quick transfer"
         );
+
+        // A process already reading the old file must see one complete version.
+        let staged_path = cwd.join(&rel);
+        let mut reader = std::fs::File::open(&staged_path).unwrap();
+        std::fs::write(&src, b"new version").unwrap();
+        copy_file_into_worktree(&src, &cwd, &sub, "demo.txt").unwrap();
+        let mut original = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut original).unwrap();
+        assert_eq!(original, b"hello quick transfer");
+        assert_eq!(std::fs::read(staged_path).unwrap(), b"new version");
+
+        // Failed rename cleans up the staged temp file without leaving orphans.
+        let fail_dir = dir.path().join("fail-dir");
+        std::fs::create_dir(&fail_dir).unwrap();
+        assert!(publish_dropped_file(&src, &fail_dir, &fail_dir).is_err());
+        assert!(std::fs::read_dir(&fail_dir).unwrap().next().is_none());
 
         #[cfg(unix)]
         {
@@ -1088,11 +1160,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_an_upload_removes_its_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let space = root.join("space-1");
+        let body = Body::from_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"partial"))])
+                .chain(futures::stream::pending()),
+        );
+        let writer = tokio::spawn(write_stream_to_temp(body, root, space.clone(), 1024));
+        // Wait until the blocking writer owns a real file before cancelling the request.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !std::fs::read_dir(&space).is_ok_and(|mut files| files.next().is_some()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while std::fs::read_dir(&space).unwrap().next().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled upload should release its temp file");
+    }
+
+    #[tokio::test]
     async fn streaming_upload_computes_sha256_and_enforces_limit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("files");
         let space_dir = root.join("space-1");
-        let tmp = space_dir.join(".f1.part");
 
         let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
             Ok(Bytes::from_static(b"hello ")),
@@ -1100,26 +1200,26 @@ mod tests {
             Ok(Bytes::from_static(b"world")),
         ];
         let body = Body::from_stream(futures::stream::iter(chunks));
-        let (size, digest) =
-            write_stream_to_temp(body, root.clone(), space_dir.clone(), tmp.clone(), 1024)
+        let (temp, size, digest) =
+            write_stream_to_temp(body, root.clone(), space_dir.clone(), 1024)
                 .await
                 .unwrap();
         assert_eq!(size, 21);
         let expected = hex_lower(&Sha256::digest(b"hello streaming world"));
         assert_eq!(digest, expected);
-        assert_eq!(std::fs::read(&tmp).unwrap(), b"hello streaming world");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"hello streaming world");
 
         // Exceeding max_bytes fails and removes the partial temp file.
-        let tmp_over = space_dir.join(".over.part");
+        drop(temp);
         let big_chunks: Vec<Result<Bytes, std::io::Error>> = vec![
             Ok(Bytes::from(vec![b'x'; 8])),
             Ok(Bytes::from(vec![b'y'; 8])),
         ];
         let big_body = Body::from_stream(futures::stream::iter(big_chunks));
-        let err = write_stream_to_temp(big_body, root, space_dir, tmp_over.clone(), 10)
+        let err = write_stream_to_temp(big_body, root, space_dir.clone(), 10)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidInput(_)));
-        assert!(!tmp_over.exists());
+        assert!(std::fs::read_dir(space_dir).unwrap().next().is_none());
     }
 }

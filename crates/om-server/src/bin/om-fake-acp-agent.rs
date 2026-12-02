@@ -7,6 +7,7 @@
 //! - anything else    : streams `echo: <text>` plus a thought and a plan, then `end_turn`
 //!
 //! `FAKE_ACP_VERSION` overrides the advertised protocol version.
+//! `FAKE_ACP_NO_LOAD=1` simulates an agent without native session loading.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -163,6 +164,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    let can_load = std::env::var("FAKE_ACP_NO_LOAD").as_deref() != Ok("1");
     eprintln!("fake acp agent started");
 
     for line in std::io::stdin().lock().lines() {
@@ -177,7 +179,7 @@ fn main() {
                 "jsonrpc": "2.0", "id": id,
                 "result": {
                     "protocolVersion": version,
-                    "agentCapabilities": {"loadSession": true},
+                    "agentCapabilities": {"loadSession": can_load},
                     "agentInfo": {"name": "fake", "version": "0.0.0"},
                     "authMethods": []
                 }
@@ -185,7 +187,7 @@ fn main() {
             Some("session/new") => agent.send(json!({
                 "jsonrpc": "2.0", "id": id, "result": {"sessionId": "fake-session-1"}
             })),
-            Some("session/load") => {
+            Some("session/load") if can_load => {
                 let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
                 agent.chunk(&sid, "user_message_chunk", "old prompt");
                 agent.chunk(&sid, "agent_message_chunk", "old reply");
