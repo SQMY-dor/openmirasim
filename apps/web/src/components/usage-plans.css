@@ -61,7 +61,8 @@
 .usage-dates { padding: 12px 15px; border-left: 2px solid var(--accent); background: var(--bg-sidebar); }
 .usage-note, .usage-no-rows, .usage-notice { margin: 0; font-size: 12px; color: var(--text-secondary); }
 .usage-no-rows { padding: 20px 0 8px; }
-.usage-notice { padding: 9px 12px; border-left: 2px solid var(--amber); background: var(--amber-soft); }
+.usage-notice { padding: 10px 14px; border: 1px solid var(--amber-border); border-left: 3px solid var(--amber); border-radius: var(--radius-sm); background: var(--amber-soft); color: var(--amber-text); }
+[data-theme="light"] .usage-notice { background: #fdf6e9; }
 .usage-metrics {
   display: grid;
   grid-template-columns: 1.15fr repeat(3, minmax(0, 1fr));
@@ -118,6 +119,7 @@
 .usage-chart button:disabled { cursor: default; }
 .usage-chart button span {
   display: block; width: min(100%, 32px); min-width: 1px;
+  background: var(--accent-border);
   background: color-mix(in srgb, var(--accent) 55%, transparent);
   border-radius: 3px 3px 0 0;
 }
