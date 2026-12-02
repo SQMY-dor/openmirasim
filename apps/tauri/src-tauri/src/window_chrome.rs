@@ -129,18 +129,33 @@ fn apply_windows_backdrop(window: &WebviewWindow, dark: Option<bool>) -> &'stati
     "gradient"
 }
 
+#[cfg(target_os = "windows")]
+fn solid_window_bg(is_light: bool) -> tauri::window::Color {
+    if is_light {
+        tauri::window::Color(232, 238, 247, 255)
+    } else {
+        tauri::window::Color(17, 22, 38, 255)
+    }
+}
+
 /// Configures the main window chrome on startup and returns the active capabilities.
 pub fn configure_window(window: &WebviewWindow) -> DesktopCapabilities {
     #[cfg(target_os = "windows")]
     {
         let _ = window.set_decorations(false);
         let _ = window.set_shadow(true);
-        let _ = window.set_theme(Some(Theme::Dark));
-        let backdrop = apply_windows_backdrop(window, Some(true));
+        let initial_light = matches!(window.theme().ok(), Some(Theme::Light));
+        let initial_theme = if initial_light {
+            Theme::Light
+        } else {
+            Theme::Dark
+        };
+        let _ = window.set_theme(Some(initial_theme));
+        let backdrop = apply_windows_backdrop(window, Some(!initial_light));
         let bg = if backdrop == "mica" {
             tauri::window::Color(0, 0, 0, 0)
         } else {
-            tauri::window::Color(17, 22, 38, 255)
+            solid_window_bg(initial_light)
         };
         let _ = window.set_background_color(Some(bg));
         DesktopCapabilities {
@@ -152,7 +167,7 @@ pub fn configure_window(window: &WebviewWindow) -> DesktopCapabilities {
     }
     #[cfg(all(desktop, not(target_os = "windows")))]
     {
-        let _ = window.set_theme(Some(Theme::Dark));
+        let _ = window.set_theme(None);
         DesktopCapabilities {
             platform: current_platform().to_string(),
             custom_titlebar: false,
@@ -183,7 +198,15 @@ pub fn apply_theme(window: &WebviewWindow, theme: &str) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             let dark = parsed.map(|t| matches!(t, Theme::Dark));
-            let _ = apply_windows_backdrop(window, dark);
+            let backdrop = apply_windows_backdrop(window, dark);
+            if backdrop != "mica" {
+                let is_light = match parsed {
+                    Some(Theme::Light) => true,
+                    None => matches!(window.theme().ok(), Some(Theme::Light)),
+                    Some(_) => false,
+                };
+                let _ = window.set_background_color(Some(solid_window_bg(is_light)));
+            }
         }
         Ok(())
     }

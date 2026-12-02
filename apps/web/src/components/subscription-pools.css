@@ -341,9 +341,9 @@
 }
 
 .sub-badge.ok {
-  border-color: rgba(45, 212, 191, 0.35);
-  background: rgba(45, 212, 191, 0.12);
-  color: var(--green-text, #34d399);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .sub-badge.accent {
@@ -353,15 +353,15 @@
 }
 
 .sub-badge.warn {
-  border-color: rgba(245, 158, 11, 0.38);
+  border-color: var(--amber-border);
   background: var(--amber-soft);
-  color: var(--amber-text, #f59e0b);
+  color: var(--amber-text);
 }
 
 .sub-badge.err {
-  border-color: rgba(248, 113, 113, 0.42);
-  background: rgba(248, 113, 113, 0.14);
-  color: var(--red-text, #f87171);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .sub-inline-edit {

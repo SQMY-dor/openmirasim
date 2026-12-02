@@ -176,7 +176,7 @@ dialog.branch-dialog::backdrop {
   .mobile-nav-tab.active {
     background: var(--surface-pill-active);
     color: var(--ink-pill-active);
-    box-shadow: 0 2px 10px rgba(4, 7, 16, 0.24);
+    box-shadow: var(--shadow-pill-active);
   }
 
   .mobile-nav-avatar {

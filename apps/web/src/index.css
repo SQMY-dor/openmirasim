@@ -28,6 +28,18 @@ select {
   color: inherit;
 }
 
+option,
+optgroup {
+  background-color: var(--bg-canvas-solid);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] option,
+[data-theme="light"] optgroup {
+  background-color: #ffffff;
+  color: #141824;
+}
+
 button {
   cursor: pointer;
 }
@@ -49,7 +61,7 @@ button {
 }
 
 .btn:hover:not(:disabled) {
-  background: var(--bg-surface-hover);
+  background: var(--surface-button-hover);
   border-color: var(--border-strong);
 }
 
@@ -61,12 +73,19 @@ button {
 .btn-primary {
   background: var(--accent);
   border-color: transparent;
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: transparent;
+}
+
+[data-theme="light"] .btn-primary:disabled {
+  opacity: 1;
+  background: #cbd6e6;
+  color: #4a556c;
+  border-color: rgba(18, 26, 46, 0.12);
 }
 
 .btn-danger {
@@ -1161,6 +1180,8 @@ button {
   border-bottom: 1px solid var(--border-subtle);
   padding: 0 10px;
   gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .drawer-tab {
@@ -1173,6 +1194,8 @@ button {
   font-size: 12px;
   padding: 9px 10px;
   border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .drawer-tab:hover {
@@ -1236,7 +1259,8 @@ button {
 }
 
 .worktree-file-btn:hover {
-  background: var(--bg-surface-hover);
+  background: var(--surface-button-hover);
+  border-color: var(--border-strong);
 }
 
 .worktree-file-path {
@@ -1393,6 +1417,7 @@ button {
 
 .team-modal {
   width: min(740px, 95vw);
+  max-width: min(740px, 95vw);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
