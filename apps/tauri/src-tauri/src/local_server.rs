@@ -301,7 +301,12 @@ pub fn client_url_and_port(bound_addr: &str) -> (String, u16) {
     if let Ok(sock) = bound_addr.parse::<SocketAddr>() {
         let port = sock.port();
         if sock.ip().is_unspecified() {
-            return (format!("http://127.0.0.1:{port}"), port);
+            let url = if sock.is_ipv6() {
+                format!("http://[::1]:{port}")
+            } else {
+                format!("http://127.0.0.1:{port}")
+            };
+            return (url, port);
         }
         return (format!("http://{sock}"), port);
     }
@@ -811,7 +816,11 @@ mod tests {
         );
         assert_eq!(
             client_url_and_port("[::]:4940"),
-            ("http://127.0.0.1:4940".into(), 4940)
+            ("http://[::1]:4940".into(), 4940)
+        );
+        assert_eq!(
+            client_url_and_port("[::1]:4941"),
+            ("http://[::1]:4941".into(), 4941)
         );
         assert_eq!(
             client_url_and_port("127.0.0.1:38877"),
