@@ -542,6 +542,15 @@ export function isPublicCleartextHttpUrl(rawUrl: string): boolean {
   ) {
     return false;
   }
+  if (host.includes(":")) {
+    const first = host.split(":")[0];
+    if (/^[0-9a-f]{1,4}$/.test(first)) {
+      const hextet = Number.parseInt(first, 16);
+      if ((hextet & 0xfe00) === 0xfc00) return false; // IPv6 Unique Local (fc00::/7)
+      if ((hextet & 0xffc0) === 0xfe80) return false; // IPv6 Link-local (fe80::/10)
+    }
+    return true;
+  }
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (m) {
     const a = Number(m[1]);
