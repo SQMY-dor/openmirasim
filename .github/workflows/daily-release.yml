@@ -1,0 +1,74 @@
+name: Daily Release
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Target UTC+8 date (YYYY-MM-DD, defaults to today in UTC+8)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Force build and release even if no push on main today"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Daily Main Push (UTC+8)
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check_push.outputs.should_build }}
+      date: ${{ steps.check_push.outputs.date }}
+      tag: ${{ steps.check_push.outputs.tag }}
+      version: ${{ steps.check_push.outputs.version }}
+      reason: ${{ steps.check_push.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 50
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Evaluate main branch push activity (UTC+8)
+        id: check_push
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "${{ github.repository }}" --branch main)
+          if [ -n "${INPUT_DATE:-}" ]; then
+            ARGS+=(--date "$INPUT_DATE")
+          fi
+          if [ "${INPUT_FORCE:-false}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          node scripts/daily-release.mjs "${ARGS[@]}"
+
+  release:
+    name: Build and Publish Daily Release
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+      build_version: ${{ needs.check.outputs.version }}
+      prerelease: false
+      include_android: false
+    secrets: inherit

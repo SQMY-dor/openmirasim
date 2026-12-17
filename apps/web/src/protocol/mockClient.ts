@@ -6,6 +6,8 @@ import type {
 import { nextScheduleAt } from "./scheduleTime";
 import {
   KNOWN_HARNESSES,
+  type ApplyServerUpdateRequest,
+  type ApplyServerUpdateResponse,
   type ApprovalDecision,
   type ApprovalId,
   type ApprovalRecord,
@@ -43,7 +45,9 @@ import {
   type Schedule,
   type ScheduleId,
   type ScheduleRun,
+  type ServerHealthzResponse,
   type ServerInfo,
+  type ServerUpdateInfo,
   type SessionEvent,
   type SessionId,
   type SessionSummary,
@@ -63,6 +67,44 @@ import {
 } from "./types";
 
 const STORAGE_KEY = "openmirasim.mock.store.v2";
+
+export type MockServerUpdateScenarioName =
+  | "up_to_date"
+  | "update_available"
+  | "check_error"
+  | "apply_error";
+
+export interface MockServerUpdateConfig {
+  scenario?: MockServerUpdateScenarioName;
+  currentVersion?: string;
+  latestVersion?: string;
+  latestTag?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  canApply?: boolean;
+  blockerReason?: string;
+  assetName?: string;
+  assetSize?: number;
+  checksumAvailable?: boolean;
+  platform?: string;
+  checkError?: string;
+  applyError?: string;
+  initialStatus?: Partial<ServerUpdateInfo>;
+  checkDelayMs?: number;
+  applyDelayMs?: number;
+  healthzFailCount?: number;
+}
+
+export type MockUpdateScenario =
+  | MockServerUpdateScenarioName
+  | MockServerUpdateConfig;
+
+declare global {
+  interface Window {
+    __OM_MOCK_UPDATE__?: MockUpdateScenario;
+  }
+}
 
 interface PersistedMockStore {
   sessions: SessionSummary[];
@@ -97,7 +139,19 @@ function makeId(prefix: string): string {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+  const timer =
+    typeof window !== "undefined" && typeof window.setTimeout === "function"
+      ? window.setTimeout.bind(window)
+      : globalThis.setTimeout.bind(globalThis);
+  return new Promise((resolve) => timer(resolve, ms));
+}
+
+function normalizeMockUpdateConfig(
+  raw: MockUpdateScenario | undefined
+): MockServerUpdateConfig {
+  if (!raw) return { scenario: "up_to_date" };
+  if (typeof raw === "string") return { scenario: raw };
+  return { scenario: raw.scenario ?? "up_to_date", ...raw };
 }
 
 function defaultSeedStore(): PersistedMockStore {
@@ -290,9 +344,43 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
     },
   ];
   private mockPushSubs: PushSubscriptionRecord[] = [];
+  private mockUpdateOverride: MockUpdateScenario | undefined;
+  private lastWindowMockOverride: MockUpdateScenario | undefined;
+  private mockCurrentVersion = "0.1.0-mock";
+  private mockUpdateApplied = false;
+  private mockHealthzFailuresRemaining = 0;
+  private mockUpdateInfo: ServerUpdateInfo | null = null;
 
   constructor() {
     this.store = this.loadStore();
+  }
+
+  /** Programmatically configure the server update mock scenario (for unit/E2E tests). */
+  setMockUpdateScenario(scenario?: MockUpdateScenario): void {
+    this.mockUpdateOverride = scenario;
+    const cfg = normalizeMockUpdateConfig(scenario);
+    this.mockCurrentVersion = cfg.currentVersion ?? "0.1.0-mock";
+    this.mockUpdateApplied = false;
+    this.mockHealthzFailuresRemaining = cfg.healthzFailCount ?? 0;
+    this.mockUpdateInfo = null;
+  }
+
+  private resolveUpdateConfig(): MockServerUpdateConfig {
+    if (this.mockUpdateOverride !== undefined) {
+      return normalizeMockUpdateConfig(this.mockUpdateOverride);
+    }
+    const winOverride =
+      typeof window !== "undefined" ? window.__OM_MOCK_UPDATE__ : undefined;
+    if (winOverride !== this.lastWindowMockOverride) {
+      this.lastWindowMockOverride = winOverride;
+      const cfg = normalizeMockUpdateConfig(winOverride);
+      this.mockCurrentVersion = cfg.currentVersion ?? "0.1.0-mock";
+      this.mockUpdateApplied = false;
+      this.mockHealthzFailuresRemaining = cfg.healthzFailCount ?? 0;
+      this.mockUpdateInfo = null;
+      return cfg;
+    }
+    return normalizeMockUpdateConfig(winOverride);
   }
 
   async getMe(): Promise<Principal> {
@@ -531,10 +619,254 @@ export class MockOpenMirasimClient implements OpenMirasimClient {
   }
 
   async connect(): Promise<ServerInfo> {
+    this.resolveUpdateConfig();
     await sleep(50);
     return {
-      serverVersion: "0.1.0-mock",
+      serverVersion: this.mockCurrentVersion,
       spaceLabel: "OpenMirasim Team Space (Local Mock)",
+    };
+  }
+
+  async checkHealthz(): Promise<ServerHealthzResponse> {
+    this.resolveUpdateConfig();
+    if (this.mockHealthzFailuresRemaining > 0) {
+      this.mockHealthzFailuresRemaining -= 1;
+      throw new Error("Mock server restarting...");
+    }
+    return {
+      status: "ok",
+      version: this.mockCurrentVersion,
+      api: 1,
+    };
+  }
+
+  async getServerUpdateStatus(): Promise<ServerUpdateInfo> {
+    const cfg = this.resolveUpdateConfig();
+    if (this.mockUpdateInfo) {
+      return { ...this.mockUpdateInfo };
+    }
+    const base: ServerUpdateInfo = {
+      current_version: this.mockCurrentVersion,
+      state: "up_to_date",
+      update_available: false,
+      can_apply: false,
+      platform: cfg.platform ?? "linux-x86_64",
+      checksum_available: false,
+      checked_at: 0,
+    };
+    return cfg.initialStatus ? { ...base, ...cfg.initialStatus } : base;
+  }
+
+  async checkServerUpdate(): Promise<ServerUpdateInfo> {
+    const cfg = this.resolveUpdateConfig();
+    const delay = cfg.checkDelayMs ?? 15;
+    if (delay > 0) {
+      await sleep(delay);
+    }
+
+    const scenario = cfg.scenario ?? "up_to_date";
+    const platform = cfg.platform ?? "linux-x86_64";
+
+    if (scenario === "check_error") {
+      const message =
+        cfg.checkError || "GitHub Release 请求失败: 无法连接到上游服务器";
+      this.mockUpdateInfo = {
+        current_version: this.mockCurrentVersion,
+        state: "failed",
+        update_available: false,
+        can_apply: false,
+        platform,
+        checksum_available: false,
+        error: message,
+        checked_at: nowMs(),
+      };
+      throw new Error(message);
+    }
+
+    if (this.mockUpdateApplied) {
+      const cleanVer = this.mockCurrentVersion.replace(/^v/i, "");
+      const tag = `v${cleanVer}`;
+      this.mockUpdateInfo = {
+        current_version: this.mockCurrentVersion,
+        latest_version: cleanVer,
+        latest_tag: tag,
+        release_url:
+          cfg.releaseUrl ??
+          `https://github.com/SQMY-dor/openmirasim/releases/tag/${tag}`,
+        published_at: cfg.publishedAt ?? "2026-12-17T15:30:00Z",
+        state: "up_to_date",
+        update_available: false,
+        can_apply: false,
+        platform,
+        asset_name:
+          cfg.assetName ?? `openmirasim-${tag}-linux-x86_64.tar.gz`,
+        asset_size: cfg.assetSize ?? 12_582_912,
+        checksum_available: true,
+        checked_at: nowMs(),
+      };
+      return { ...this.mockUpdateInfo };
+    }
+
+    if (scenario === "update_available" || scenario === "apply_error") {
+      const latestVersion = (cfg.latestVersion ?? "0.1.20261217").replace(
+        /^v/i,
+        ""
+      );
+      const latestTag = cfg.latestTag ?? `v${latestVersion}`;
+      const checksumAvailable = cfg.checksumAvailable ?? true;
+      const canApply = (cfg.canApply ?? true) && checksumAvailable;
+      this.mockUpdateInfo = {
+        current_version: this.mockCurrentVersion,
+        latest_version: latestVersion,
+        latest_tag: latestTag,
+        release_url:
+          cfg.releaseUrl ??
+          `https://github.com/SQMY-dor/openmirasim/releases/tag/${latestTag}`,
+        release_notes:
+          cfg.releaseNotes ?? "包含服务端每日构建与 SHA-256 校验更新。",
+        published_at: cfg.publishedAt ?? "2026-12-17T15:30:00Z",
+        state: "update_available",
+        update_available: true,
+        can_apply: canApply,
+        platform,
+        asset_name:
+          cfg.assetName ?? `openmirasim-${latestTag}-linux-x86_64.tar.gz`,
+        asset_size: cfg.assetSize ?? 12_582_912,
+        checksum_available: checksumAvailable,
+        blocker_reason: cfg.blockerReason,
+        target_version: latestVersion,
+        checked_at: nowMs(),
+      };
+      return { ...this.mockUpdateInfo };
+    }
+
+    const latestVersion = (
+      cfg.latestVersion ?? this.mockCurrentVersion
+    ).replace(/^v/i, "");
+    const latestTag = cfg.latestTag ?? `v${latestVersion}`;
+    this.mockUpdateInfo = {
+      current_version: this.mockCurrentVersion,
+      latest_version: latestVersion,
+      latest_tag: latestTag,
+      release_url:
+        cfg.releaseUrl ??
+        `https://github.com/SQMY-dor/openmirasim/releases/tag/${latestTag}`,
+      release_notes: cfg.releaseNotes,
+      published_at: cfg.publishedAt ?? "2026-12-17T15:30:00Z",
+      state: "up_to_date",
+      update_available: false,
+      can_apply: false,
+      platform,
+      asset_name:
+        cfg.assetName ?? `openmirasim-${latestTag}-linux-x86_64.tar.gz`,
+      asset_size: cfg.assetSize ?? 12_582_912,
+      checksum_available: cfg.checksumAvailable ?? true,
+      blocker_reason: cfg.blockerReason,
+      checked_at: nowMs(),
+    };
+    return { ...this.mockUpdateInfo };
+  }
+
+  async applyServerUpdate(
+    req: ApplyServerUpdateRequest = { defer_restart: false }
+  ): Promise<ApplyServerUpdateResponse> {
+    const cfg = this.resolveUpdateConfig();
+    const delay = cfg.applyDelayMs ?? 15;
+    if (delay > 0) {
+      await sleep(delay);
+    }
+
+    const scenario = cfg.scenario ?? "up_to_date";
+    const platform = cfg.platform ?? "linux-x86_64";
+
+    if (scenario === "apply_error" || cfg.applyError) {
+      const message =
+        cfg.applyError || "更新包 SHA-256 校验失败，已回滚并保留当前版本";
+      const latestVersion = (
+        cfg.latestVersion ??
+        this.mockUpdateInfo?.latest_version ??
+        "0.1.20261217"
+      ).replace(/^v/i, "");
+      const latestTag =
+        cfg.latestTag ?? this.mockUpdateInfo?.latest_tag ?? `v${latestVersion}`;
+      this.mockUpdateInfo = {
+        current_version: this.mockCurrentVersion,
+        latest_version: latestVersion,
+        latest_tag: latestTag,
+        release_url:
+          cfg.releaseUrl ??
+          `https://github.com/SQMY-dor/openmirasim/releases/tag/${latestTag}`,
+        published_at: cfg.publishedAt ?? "2026-12-17T15:30:00Z",
+        state: "failed",
+        update_available: true,
+        can_apply: true,
+        platform,
+        asset_name:
+          cfg.assetName ?? `openmirasim-${latestTag}-linux-x86_64.tar.gz`,
+        asset_size: cfg.assetSize ?? 12_582_912,
+        checksum_available: true,
+        target_version: latestVersion,
+        error: message,
+        checked_at: nowMs(),
+      };
+      throw new Error(message);
+    }
+
+    if (scenario === "check_error") {
+      throw new Error(
+        cfg.checkError || "GitHub Release 请求失败: 无法连接到上游服务器"
+      );
+    }
+
+    if (
+      this.mockUpdateApplied ||
+      (scenario === "up_to_date" && !this.mockUpdateInfo?.update_available)
+    ) {
+      throw new Error("[conflict] 当前已是最新版本");
+    }
+
+    const previousVersion = this.mockCurrentVersion;
+    const targetVersion = (
+      cfg.latestVersion ??
+      this.mockUpdateInfo?.latest_version ??
+      "0.1.20261217"
+    ).replace(/^v/i, "");
+    const targetTag =
+      cfg.latestTag ?? this.mockUpdateInfo?.latest_tag ?? `v${targetVersion}`;
+    const deferRestart = Boolean(req.defer_restart);
+
+    this.mockCurrentVersion = targetVersion;
+    this.mockUpdateApplied = true;
+    this.mockHealthzFailuresRemaining = cfg.healthzFailCount ?? 0;
+    this.mockUpdateInfo = {
+      current_version: targetVersion,
+      latest_version: targetVersion,
+      latest_tag: targetTag,
+      release_url:
+        cfg.releaseUrl ??
+        `https://github.com/SQMY-dor/openmirasim/releases/tag/${targetTag}`,
+      published_at: cfg.publishedAt ?? "2026-12-17T15:30:00Z",
+      state: deferRestart ? "restart_required" : "up_to_date",
+      update_available: false,
+      can_apply: false,
+      platform,
+      asset_name:
+        cfg.assetName ?? `openmirasim-${targetTag}-linux-x86_64.tar.gz`,
+      asset_size: cfg.assetSize ?? 12_582_912,
+      checksum_available: true,
+      checked_at: nowMs(),
+    };
+
+    return {
+      state: deferRestart ? "restart_required" : "restarting",
+      previous_version: previousVersion,
+      target_version: targetVersion,
+      target_tag: targetTag,
+      restart_required: true,
+      self_restarting: !deferRestart,
+      message: deferRestart
+        ? `服务端已更新至 ${targetTag}，等待桌面端重启生效`
+        : `服务端已更新至 ${targetTag}，正在优雅重启恢复`,
     };
   }
 

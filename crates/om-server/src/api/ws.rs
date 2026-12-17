@@ -217,7 +217,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mut princ
                             &ctrl_tx,
                             ServerMessage::Welcome {
                                 protocol_version: WS_PROTOCOL_VERSION,
-                                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                                server_version: crate::server_version().to_string(),
                             },
                         )
                         .await

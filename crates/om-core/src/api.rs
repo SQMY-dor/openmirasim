@@ -302,6 +302,87 @@ pub struct ListDispatchesResponse {
     pub dispatches: Vec<Dispatch>,
 }
 
+/// Lifecycle state of the server's self-update engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ServerUpdateState {
+    UpToDate,
+    UpdateAvailable,
+    Updating,
+    RestartRequired,
+    Restarting,
+    Failed,
+}
+
+/// `GET /api/v1/system/update/status` and `POST /api/v1/system/update/check`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServerUpdateInfo {
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub published_at: Option<String>,
+    pub state: ServerUpdateState,
+    pub update_available: bool,
+    pub can_apply: bool,
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub asset_size: Option<u64>,
+    pub checksum_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocker_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub checked_at: i64,
+}
+
+/// `POST /api/v1/system/update/apply`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyServerUpdateRequest {
+    /// When true, om-server atomically swaps binaries/web assets and returns
+    /// `RestartRequired` without self-spawning, allowing a desktop supervisor
+    /// (Tauri `LocalServer`) to perform `restart_local_server`.
+    #[serde(default)]
+    pub defer_restart: bool,
+}
+
+/// Response of `POST /api/v1/system/update/apply`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyServerUpdateResponse {
+    pub state: ServerUpdateState,
+    pub previous_version: String,
+    pub target_version: String,
+    pub target_tag: String,
+    pub restart_required: bool,
+    pub self_restarting: bool,
+    pub message: String,
+}
+
 /// Machine-readable error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

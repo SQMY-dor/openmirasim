@@ -3,6 +3,8 @@ import type { DiscussionsClient } from "./discussionsClient";
 import type { FilesClient } from "./filesClient";
 import type { TeamClient } from "./teamClient";
 import type {
+  ApplyServerUpdateRequest,
+  ApplyServerUpdateResponse,
   ApprovalDecision,
   ApprovalId,
   ApprovalRuleView,
@@ -39,7 +41,9 @@ import type {
   Schedule,
   ScheduleId,
   ScheduleRun,
+  ServerHealthzResponse,
   ServerInfo,
+  ServerUpdateInfo,
   SessionEvent,
   SessionId,
   SessionSummary,
@@ -82,6 +86,18 @@ export interface OpenMirasimClient {
 
   /** Verify token against the server and return server metadata. */
   connect(): Promise<ServerInfo>;
+
+  /** Fetch server `/healthz` metadata (`GET /healthz`). */
+  checkHealthz(): Promise<ServerHealthzResponse>;
+
+  /** Read cached/current server self-update status (`GET /api/v1/system/update/status`). */
+  getServerUpdateStatus(): Promise<ServerUpdateInfo>;
+
+  /** Check GitHub Releases for a newer server version (`POST /api/v1/system/update/check`). */
+  checkServerUpdate(): Promise<ServerUpdateInfo>;
+
+  /** Trigger server self-update download, verify, swap and optional restart (`POST /api/v1/system/update/apply`). */
+  applyServerUpdate(req?: ApplyServerUpdateRequest): Promise<ApplyServerUpdateResponse>;
 
   /** Return the authenticated member principal (`GET /api/v1/me`). */
   getMe(): Promise<Principal>;

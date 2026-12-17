@@ -1770,6 +1770,13 @@ export function App() {
         onConnectLocal={async (url, token) => {
           await handleConnectServer(url, token);
         }}
+        onServerVersionUpdated={(serverVersion) => {
+          setServerInfo((prev) =>
+            prev
+              ? { ...prev, serverVersion }
+              : { serverVersion, spaceLabel: "OpenMirasim" }
+          );
+        }}
         onOpenAssistantChat={
           client.team ? (assistantId) => void handleOpenAssistantChat(assistantId) : undefined
         }

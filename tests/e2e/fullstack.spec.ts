@@ -1,9 +1,12 @@
 import { expect, test } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import type { ListApprovalsResponse } from "../../apps/web/src/generated/ListApprovalsResponse";
 import type { ListEventsResponse } from "../../apps/web/src/generated/ListEventsResponse";
 import type { ListScheduleRunsResponse } from "../../apps/web/src/generated/ListScheduleRunsResponse";
@@ -185,7 +188,7 @@ test("automation, attention inbox and conversation branches use the live gateway
       await page.locator("#team-sched-interval-input").fill("600");
       await page.locator("#team-sched-target-kind").selectOption("new_session");
       await page.locator("#team-sched-harness").selectOption("mock");
-      await page.getByLabel("工作区").selectOption(workspace.id);
+      await page.getByRole("combobox", { name: "工作区" }).selectOption(workspace.id);
       await page.getByLabel("运行环境").selectOption("direct");
       await page.locator("#team-confirm-create-schedule-btn").click();
       const schedule = page.locator("[data-schedule-id]").filter({ hasText: name });
@@ -1433,6 +1436,289 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       await ctx.close();
       await stopServer(server);
       removeDirSafe(dataDir);
+    }
+  });
+
+  test("Server Update E2E: check GitHub Release, reject bad checksum safely, apply real update and recover /healthz", async ({
+    browser,
+  }) => {
+    test.setTimeout(120_000);
+    expect(fs.existsSync(SERVER_BIN)).toBe(true);
+    expect(fs.existsSync(path.join(STATIC_DIR, "index.html"))).toBe(true);
+
+    const buildStoreZip = (entries: Array<{ name: string; data: Buffer }>): Buffer => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name.replace(/\\/g, "/"), "utf8");
+        const crc = zlib.crc32(entry.data) >>> 0;
+        const size = entry.data.length;
+
+        const localHeader = Buffer.alloc(30);
+        localHeader.writeUInt32LE(0x04034b50, 0);
+        localHeader.writeUInt16LE(20, 4);
+        localHeader.writeUInt16LE(0, 6);
+        localHeader.writeUInt16LE(0, 8); // STORE
+        localHeader.writeUInt16LE(0, 10);
+        localHeader.writeUInt16LE(0, 12);
+        localHeader.writeUInt32LE(crc, 14);
+        localHeader.writeUInt32LE(size, 18);
+        localHeader.writeUInt32LE(size, 22);
+        localHeader.writeUInt16LE(nameBuf.length, 26);
+        localHeader.writeUInt16LE(0, 28);
+
+        localParts.push(localHeader, nameBuf, entry.data);
+
+        const centralHeader = Buffer.alloc(46);
+        centralHeader.writeUInt32LE(0x02014b50, 0);
+        centralHeader.writeUInt16LE(20, 4);
+        centralHeader.writeUInt16LE(20, 6);
+        centralHeader.writeUInt16LE(0, 8);
+        centralHeader.writeUInt16LE(0, 10); // STORE
+        centralHeader.writeUInt16LE(0, 12);
+        centralHeader.writeUInt16LE(0, 14);
+        centralHeader.writeUInt32LE(crc, 16);
+        centralHeader.writeUInt32LE(size, 20);
+        centralHeader.writeUInt32LE(size, 24);
+        centralHeader.writeUInt16LE(nameBuf.length, 28);
+        centralHeader.writeUInt16LE(0, 30);
+        centralHeader.writeUInt16LE(0, 32);
+        centralHeader.writeUInt16LE(0, 34);
+        centralHeader.writeUInt16LE(0, 36);
+        centralHeader.writeUInt32LE(0, 38);
+        centralHeader.writeUInt32LE(offset, 42);
+
+        centralParts.push(centralHeader, nameBuf);
+        offset += localHeader.length + nameBuf.length + size;
+      }
+
+      const centralDir = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(0, 4);
+      eocd.writeUInt16LE(0, 6);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(centralDir.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      eocd.writeUInt16LE(0, 20);
+
+      return Buffer.concat([...localParts, centralDir, eocd]);
+    };
+
+    const collectDirEntries = (
+      dir: string,
+      prefix: string,
+      transformHtml?: (html: string) => string
+    ): Array<{ name: string; data: Buffer }> => {
+      const out: Array<{ name: string; data: Buffer }> = [];
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, item.name);
+        const rel = `${prefix}/${item.name}`;
+        if (item.isDirectory()) {
+          out.push(...collectDirEntries(full, rel, transformHtml));
+        } else if (item.isFile()) {
+          let data = fs.readFileSync(full);
+          if (rel === "web/index.html" && transformHtml) {
+            data = Buffer.from(transformHtml(data.toString("utf8")), "utf8");
+          }
+          out.push({ name: rel, data });
+        }
+      }
+      return out;
+    };
+
+    const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), "om-update-e2e-"));
+    const dataDir = path.join(rootTmp, "data");
+    const binDir = path.join(rootTmp, "bin");
+    const webDir = path.join(rootTmp, "web");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.cpSync(STATIC_DIR, webDir, { recursive: true });
+
+    const tmpServerBin = path.join(binDir, `om-server${EXE_EXT}`);
+    fs.copyFileSync(SERVER_BIN, tmpServerBin);
+    if (process.platform !== "win32") {
+      fs.chmodSync(tmpServerBin, 0o755);
+    }
+
+    const releaseTag = "v9.9.9";
+    const updateMarker = "<!-- om-fullstack-updated-v9.9.9 -->";
+    const assetName =
+      process.platform === "win32"
+        ? `OpenMirasim-${releaseTag}-windows-x64-portable.zip`
+        : `openmirasim-${releaseTag}-linux-x86_64.tar.gz`;
+
+    let archiveBytes: Buffer;
+    if (process.platform === "win32") {
+      const entries = [
+        { name: `om-server.exe`, data: fs.readFileSync(SERVER_BIN) },
+        ...collectDirEntries(STATIC_DIR, "web", (html) => `${html}\n${updateMarker}`),
+      ];
+      archiveBytes = buildStoreZip(entries);
+    } else {
+      const stageRoot = path.join(rootTmp, "pkg", `openmirasim-${releaseTag}-linux-x86_64`);
+      fs.mkdirSync(path.join(stageRoot, "bin"), { recursive: true });
+      fs.copyFileSync(SERVER_BIN, path.join(stageRoot, "bin", "om-server"));
+      fs.chmodSync(path.join(stageRoot, "bin", "om-server"), 0o755);
+      fs.cpSync(STATIC_DIR, path.join(stageRoot, "web"), { recursive: true });
+      const idxPath = path.join(stageRoot, "web", "index.html");
+      fs.writeFileSync(idxPath, `${fs.readFileSync(idxPath, "utf8")}\n${updateMarker}`);
+      const archiveOut = path.join(rootTmp, assetName);
+      execFileSync("tar", ["-czf", archiveOut, "-C", path.dirname(stageRoot), path.basename(stageRoot)]);
+      archiveBytes = fs.readFileSync(archiveOut);
+    }
+
+    const archiveSha = crypto.createHash("sha256").update(archiveBytes).digest("hex");
+    let mockMode: "bad_checksum" | "good" = "bad_checksum";
+
+    const mockGhServer = http.createServer((req, res) => {
+      const addr = mockGhServer.address();
+      const ghPort = typeof addr === "object" && addr ? addr.port : 0;
+      const ghBase = `http://127.0.0.1:${ghPort}`;
+
+      if (req.url === "/repos/SQMY-dor/openmirasim/releases/latest") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            tag_name: releaseTag,
+            html_url: `${ghBase}/releases/tag/${releaseTag}`,
+            body: "Full-stack automated update test release",
+            published_at: "2026-12-17T15:30:00Z",
+            draft: false,
+            prerelease: false,
+            assets: [
+              {
+                name: assetName,
+                size: archiveBytes.length,
+                browser_download_url: `${ghBase}/dl/asset`,
+              },
+              {
+                name: "SHA256SUMS.txt",
+                size: 128,
+                browser_download_url: `${ghBase}/dl/sums`,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === "/dl/asset") {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(archiveBytes);
+        return;
+      }
+      if (req.url === "/dl/sums") {
+        const hash = mockMode === "bad_checksum" ? "0".repeat(64) : archiveSha;
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(`${hash}  ${assetName}\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => mockGhServer.listen(0, "127.0.0.1", () => resolve()));
+    const ghAddr = mockGhServer.address();
+    const ghPort = typeof ghAddr === "object" && ghAddr ? ghAddr.port : 0;
+    const mockGhUrl = `http://127.0.0.1:${ghPort}`;
+
+    const port = await findFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const server = spawn(tmpServerBin, [], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        OM_BIND: `127.0.0.1:${port}`,
+        OM_DATA_DIR: dataDir,
+        OM_TOKEN: TOKEN,
+        OM_ALLOW_DIRECT_SANDBOX: "1",
+        OM_STATIC_DIR: webDir,
+        OM_UPDATE_GITHUB_API_URL: mockGhUrl,
+        OM_UPDATE_TARGET_BIN: tmpServerBin,
+        OM_UPDATE_TARGET_WEB_DIR: webDir,
+        RUST_LOG: "info",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+
+    try {
+      await waitForHealthz(baseUrl);
+      await page.goto(baseUrl);
+      await page.locator("#server-url-input").fill(baseUrl);
+      await page.locator("#access-token-input").fill(TOKEN);
+      await page.locator("#connect-submit-btn").click();
+      await expect(page.locator("#open-settings-btn")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      await page.locator("#open-settings-btn").click();
+      await expect(page.locator("#settings-modal")).toBeVisible();
+      await page.locator("#settings-nav-app").click();
+      const card = page.locator("#settings-version-card");
+      await expect(card).toBeVisible();
+
+      // 1. Check GitHub Release -> displays available update v9.9.9
+      await card.locator("#check-server-update-btn").click();
+      await expect(card.locator("#server-update-chip")).toContainText(
+        "发现新版本 v9.9.9",
+        { timeout: 10_000 }
+      );
+      await expect(card.locator("#apply-server-update-btn")).toBeEnabled();
+
+      // 2. Apply with mismatched SHA256SUMS.txt -> safe failure, existing web/bin untouched
+      mockMode = "bad_checksum";
+      await card.locator("#apply-server-update-btn").click();
+      await expect(card.locator("#server-update-chip")).toHaveText("更新失败", {
+        timeout: 10_000,
+      });
+      await expect(card.locator("#server-update-error")).toContainText("SHA-256");
+      expect(fs.readFileSync(path.join(webDir, "index.html"), "utf8")).not.toContain(
+        updateMarker
+      );
+
+      // 3. Switch mock GitHub server to good checksum, apply -> server swaps, respawns, and UI recovers via /healthz
+      mockMode = "good";
+      await card.locator("#apply-server-update-btn").click();
+      await expect(card.locator("#server-update-chip")).toHaveText("已是最新", {
+        timeout: 30_000,
+      });
+      await expect(card.locator("#server-update-notice")).toBeVisible();
+
+      // Verify respawned om-server serves updated web/index.html and healthy /healthz
+      await waitForHealthz(baseUrl);
+      const updatedIndex = await (await fetch(`${baseUrl}/index.html`)).text();
+      expect(updatedIndex).toContain(updateMarker);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await ctx.close();
+      await new Promise<void>((resolve) => mockGhServer.close(() => resolve()));
+      await stopServer(server);
+      if (process.platform === "win32") {
+        const escaped = tmpServerBin.replace(/'/g, "''");
+        try {
+          execFileSync(
+            "powershell",
+            [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${escaped}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+            ],
+            { stdio: "ignore" }
+          );
+        } catch {
+          // ignore cleanup failure if process already exited
+        }
+      }
+      removeDirSafe(rootTmp);
     }
   });
 });

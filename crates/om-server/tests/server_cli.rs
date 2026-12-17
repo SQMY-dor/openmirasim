@@ -26,7 +26,7 @@ fn command_line_queries_exit_before_server_initialization() {
         assert!(output.status.success());
         assert_eq!(
             std::str::from_utf8(&output.stdout).unwrap().trim(),
-            concat!("om-server ", env!("CARGO_PKG_VERSION"))
+            format!("om-server {}", om_server::server_version())
         );
     }
     let assert_rejected = |args: &[&str]| {

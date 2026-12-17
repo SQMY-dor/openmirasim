@@ -21,6 +21,7 @@ mod session_branches;
 mod session_sharing;
 mod team;
 mod team_invites;
+pub mod update;
 mod usage_dashboard;
 pub mod ws;
 
@@ -112,6 +113,7 @@ pub struct ApiExtensions {
     pub goals: Option<GoalRunner>,
     pub dispatcher: Option<Dispatcher>,
     pub hub_store_path: Option<PathBuf>,
+    pub restart_tx: Option<update::RestartSender>,
 }
 
 /// Shared Axum router state.
@@ -140,6 +142,7 @@ pub(super) struct GatewayState {
     pub(super) team: crate::team::TeamService,
     pub(super) discussions: Arc<crate::discussions::DiscussionService>,
     pub(super) probe_cache: ProbeCache,
+    pub(super) update: Arc<update::UpdateService>,
 }
 
 impl FromRef<GatewayState> for AppState {
@@ -149,6 +152,7 @@ impl FromRef<GatewayState> for AppState {
 }
 
 /// Wrapper translating [`CoreError`] into the canonical [`ApiError`] JSON HTTP response.
+#[derive(Debug)]
 pub struct HttpApiError(pub ApiError);
 
 impl From<CoreError> for HttpApiError {
@@ -181,6 +185,22 @@ pub fn build_router(state: AppState) -> Router {
 /// registry, persistent PWA push store, optional VAPID key, native PTY supervisor,
 /// Schedules/Goals/Dispatch engines, and two-tier MCP Hub / Skills registry).
 pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Router {
+    build_router_inner(state, ext, None)
+}
+
+#[cfg(test)]
+pub(super) fn build_test_router_with_update(
+    state: AppState,
+    update_override: update::UpdateService,
+) -> Router {
+    build_router_inner(state, ApiExtensions::default(), Some(update_override))
+}
+
+fn build_router_inner(
+    state: AppState,
+    ext: ApiExtensions,
+    update_override: Option<update::UpdateService>,
+) -> Router {
     let auth = Auth::new(state.orchestrator.db().clone());
     let push = PushStore::new(
         ext.push_store_path,
@@ -203,6 +223,10 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
     let team = crate::team::TeamService::new(state.orchestrator.clone());
     let team_arc = Arc::new(team.clone());
     let discussions = Arc::new(crate::discussions::DiscussionService::new(team_arc));
+    let update = Arc::new(
+        update_override
+            .unwrap_or_else(|| update::UpdateService::new(state.config.static_dir.clone(), ext.restart_tx)),
+    );
     let gw = GatewayState {
         app: state.clone(),
         auth,
@@ -216,6 +240,7 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         team,
         discussions,
         probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        update,
     };
 
     let api_routes = Router::new()
@@ -322,6 +347,10 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .route("/skills", get(list_skills).post(create_skill))
         .route("/skills/{id}", patch(update_skill).delete(delete_skill))
         .route("/hub/effective", get(get_effective_hub))
+        // Self-update engine (R2)
+        .route("/system/update/status", get(update::get_status))
+        .route("/system/update/check", post(update::check_update))
+        .route("/system/update/apply", post(update::apply_update))
         .layer(middleware::from_fn_with_state(gw.clone(), require_auth));
 
     let mut router = Router::new()
@@ -545,7 +574,7 @@ pub const API_VERSION: u32 = 1;
 async fn healthz() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::server_version(),
         api: API_VERSION,
     })
 }

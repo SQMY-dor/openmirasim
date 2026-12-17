@@ -7,6 +7,8 @@ export type { Action } from "../generated/Action";
 export type { AddMemberRequest } from "../generated/AddMemberRequest";
 export type { ApiError } from "../generated/ApiError";
 export type { ApiErrorCode } from "../generated/ApiErrorCode";
+export type { ApplyServerUpdateRequest } from "../generated/ApplyServerUpdateRequest";
+export type { ApplyServerUpdateResponse } from "../generated/ApplyServerUpdateResponse";
 export type { ApprovalDecision } from "../generated/ApprovalDecision";
 export type { ApprovalId } from "../generated/ApprovalId";
 export type { ApprovalOption } from "../generated/ApprovalOption";
@@ -79,6 +81,8 @@ export type { ScheduleRunId } from "../generated/ScheduleRunId";
 export type { ScheduleSpec } from "../generated/ScheduleSpec";
 export type { ScheduleTarget } from "../generated/ScheduleTarget";
 export type { ServerMessage } from "../generated/ServerMessage";
+export type { ServerUpdateInfo } from "../generated/ServerUpdateInfo";
+export type { ServerUpdateState } from "../generated/ServerUpdateState";
 export type { SessionConfig } from "../generated/SessionConfig";
 export type { SessionEvent } from "../generated/SessionEvent";
 export type { SessionId } from "../generated/SessionId";
@@ -136,6 +140,12 @@ export interface StreamDiagnostics {
 export interface ServerInfo {
   serverVersion: string;
   spaceLabel: string;
+}
+
+export interface ServerHealthzResponse {
+  status: string;
+  version: string;
+  api?: number;
 }
 
 /** Matches `GET /api/v1/harnesses` (`om_server::harness::HarnessDescriptor`). */

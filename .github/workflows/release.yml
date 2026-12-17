@@ -19,6 +19,27 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v0.1.20261217)"
+        required: true
+        type: string
+      build_version:
+        description: "Effective om-server build version passed via OM_BUILD_VERSION (defaults to tag without leading v)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      include_android:
+        description: "Build and publish Android arm64 APK"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -32,13 +53,16 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      include_android: ${{ steps.meta.outputs.include_android }}
     steps:
       - name: Determine tag and version
         id: meta
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUILD_VERSION: ${{ inputs.build_version }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_INCLUDE_ANDROID: ${{ inputs.include_android }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -54,8 +78,18 @@ jobs:
             exit 1
           fi
 
-          VERSION="${TAG#v}"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PRERELEASE" = "true" ]; then
+          if [ -n "${INPUT_BUILD_VERSION:-}" ]; then
+            VERSION="${INPUT_BUILD_VERSION#v}"
+          else
+            VERSION="${TAG#v}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid build version '$VERSION' (expected semver like 0.1.0 or 0.1.20261217)"
+            exit 1
+          fi
+
+          if ([ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]) && [ "${INPUT_PRERELEASE:-false}" = "true" ]; then
             PRERELEASE="true"
           elif [[ "$VERSION" == *-* ]]; then
             PRERELEASE="true"
@@ -63,10 +97,17 @@ jobs:
             PRERELEASE="false"
           fi
 
+          if [ "$EVENT_NAME" = "workflow_call" ] && [ "${INPUT_INCLUDE_ANDROID:-true}" = "false" ]; then
+            INCLUDE_ANDROID="false"
+          else
+            INCLUDE_ANDROID="true"
+          fi
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=$TAG version=$VERSION prerelease=$PRERELEASE"
+          echo "include_android=$INCLUDE_ANDROID" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=$TAG version=$VERSION prerelease=$PRERELEASE include_android=$INCLUDE_ANDROID"
 
   linux-binaries:
     name: Linux Binaries (x86_64)
@@ -98,6 +139,8 @@ jobs:
           pnpm build
 
       - name: Build Linux release binaries
+        env:
+          OM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cargo build --release \
             --bin om-server \
@@ -191,6 +234,8 @@ jobs:
 
       - name: Build bundled Windows om-server.exe sidecar
         shell: pwsh
+        env:
+          OM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           cargo build --release -p om-server --bin om-server
@@ -270,6 +315,7 @@ jobs:
   android-apk:
     name: Android Client (arm64 APK)
     needs: prepare
+    if: needs.prepare.outputs.include_android == 'true'
     runs-on: ubuntu-latest
     outputs:
       sign_mode: ${{ steps.sign.outputs.sign_mode }}
@@ -415,6 +461,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, linux-binaries, windows-client, android-apk]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.linux-binaries.result == 'success' && needs.windows-client.result == 'success' && (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
@@ -438,15 +485,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          INCLUDE_ANDROID: ${{ needs.prepare.outputs.include_android }}
           REPO: ${{ github.repository }}
           ANDROID_SIGN_MODE: ${{ needs.android-apk.outputs.sign_mode }}
           ANDROID_CERT_SHA256: ${{ needs.android-apk.outputs.cert_sha256 }}
         run: |
           set -euo pipefail
-          if [ "$ANDROID_SIGN_MODE" = "fixed-release-keystore" ]; then
-            SIGN_NOTE="> **Android 固定签名**：本 APK 使用仓库固定 Release 证书签名（证书 SHA-256：\`${ANDROID_CERT_SHA256}\`），后续新版本可直接覆盖升级并保留本地数据。"
-          else
-            SIGN_NOTE="> **Android 签名说明**：未配置仓库 \`ANDROID_KEYSTORE_BASE64\` Secret，本次使用临时自签名证书（可直接安装，但跨版本覆盖升级需先卸载旧版）。"
+          ANDROID_ASSET_ROW=""
+          SIGN_NOTE=""
+          if [ "${INCLUDE_ANDROID:-true}" = "true" ]; then
+            ANDROID_ASSET_ROW="| **Android (ARM64)** | \`OpenMirasim-${RELEASE_TAG}-android-arm64.apk\` | Android ARM64 客户端安装包（已对齐并签名，可直接侧载安装；适配顶部状态栏安全区与暗/亮双主题） |"$'\n'
+            if [ "$ANDROID_SIGN_MODE" = "fixed-release-keystore" ]; then
+              SIGN_NOTE=$'\n'"> **Android 固定签名**：本 APK 使用仓库固定 Release 证书签名（证书 SHA-256：\`${ANDROID_CERT_SHA256}\`），后续新版本可直接覆盖升级并保留本地数据。"
+            else
+              SIGN_NOTE=$'\n'"> **Android 签名说明**：未配置仓库 \`ANDROID_KEYSTORE_BASE64\` Secret，本次使用临时自签名证书（可直接安装，但跨版本覆盖升级需先卸载旧版）。"
+            fi
           fi
           cat > release-notes.md <<EOF
           ## OpenMirasim ${RELEASE_TAG}
@@ -458,8 +511,7 @@ jobs:
           | **Linux (x86_64)** | \`openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz\` | 服务端与命令行完整二进制包（含 \`om-server\`、\`om-cli\`、\`om-gateway\`、\`om-gui-bridge\` 及预构建 Web 前端 \`web/\`） |
           | **Windows (x64 安装版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-setup.exe\` | Tauri v2 桌面端 NSIS 安装包（内置 \`om-server.exe\` 服务端与 \`web/\` 前端，支持一键本机/局域网服务端模式、Mica 材质与系统托盘） |
           | **Windows (x64 便携版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-portable.zip\` | 解压即用绿色便携包（含 \`OpenMirasim.exe\` + 内置 \`om-server.exe\` + \`web/\`，同样完整支持服务端模式） |
-          | **Android (ARM64)** | \`OpenMirasim-${RELEASE_TAG}-android-arm64.apk\` | Android ARM64 客户端安装包（已对齐并签名，可直接侧载安装；适配顶部状态栏安全区与暗/亮双主题） |
-          | **校验和** | \`SHA256SUMS.txt\` | 全部发布包 SHA-256 校验值 |
+          ${ANDROID_ASSET_ROW}| **校验和** | \`SHA256SUMS.txt\` | 全部发布包 SHA-256 校验值 |
 
           ### Linux 一键安装为 systemd 服务（推荐）
 
@@ -476,7 +528,6 @@ jobs:
           \`\`\`bash
           OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
           \`\`\`
-
           ${SIGN_NOTE}
           EOF
 

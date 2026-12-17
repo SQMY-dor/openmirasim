@@ -78,6 +78,7 @@ export interface SettingsModalProps {
   desktopCapabilities?: DesktopCapabilities | null;
   onCloseToTrayChanged?: (enabled: boolean) => void;
   onConnectLocal?: (serverUrl: string, token: string) => Promise<void>;
+  onServerVersionUpdated?: (serverVersion: string) => void;
   onOpenAssistantChat?: (assistantId: string) => void;
   onDisconnect?: () => void;
   onSelfTokenRevoked?: () => void;
@@ -131,6 +132,7 @@ export function SettingsModal({
   desktopCapabilities,
   onCloseToTrayChanged,
   onConnectLocal,
+  onServerVersionUpdated,
   onOpenAssistantChat,
   onDisconnect,
   onSelfTokenRevoked,
@@ -562,6 +564,7 @@ export function SettingsModal({
             {activeSection === "app" && (
               <LocalServerSettingsPanel
                 client={client}
+                principal={principal}
                 serverInfo={serverInfo}
                 connectionState={connectionState}
                 desktopCapabilities={desktopCapabilities}
@@ -569,6 +572,7 @@ export function SettingsModal({
                 pushEnabled={pushEnabled}
                 onPushStateChanged={onPushStateChanged}
                 onConnectLocal={onConnectLocal}
+                onServerVersionUpdated={onServerVersionUpdated}
                 clientVersion={clientVersion}
                 revision={revision}
               />

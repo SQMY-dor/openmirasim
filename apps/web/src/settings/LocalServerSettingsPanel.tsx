@@ -1,6 +1,9 @@
 import {
+  AlertCircle,
   Check,
   Copy,
+  Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   Info,
@@ -11,7 +14,7 @@ import {
   Terminal,
   Wifi,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { PushNotificationPanel } from "../components/TeamConsole";
 import {
   copyTextToClipboard,
@@ -35,10 +38,32 @@ import {
   type LocalServerInfo,
 } from "../desktop/tauriBridge";
 import type { OpenMirasimClient } from "../protocol/client";
-import type { ConnectionState, ServerInfo } from "../protocol/types";
+import {
+  isSafeHttpUrl,
+  roleCan,
+  type ConnectionState,
+  type Principal,
+  type ServerInfo,
+} from "../protocol/types";
+import {
+  createInitialServerUpdateModel,
+  formatVersionLabel,
+  getApplyButtonDisabledReason,
+  getServerUpdateChip,
+  getTrackedServerUpdateSnapshot,
+  hydrateTrackedServerUpdate,
+  isCheckButtonDisabled,
+  markPostUpdateRecovery,
+  shouldShowApplyButton,
+  startTrackedApplyServerUpdate,
+  startTrackedCheckServerUpdate,
+  subscribeServerUpdate,
+  type ServerUpdateModel,
+} from "./serverUpdate";
 
 export interface LocalServerSettingsPanelProps {
   client: OpenMirasimClient;
+  principal?: Principal | null;
   serverInfo: ServerInfo | null;
   connectionState?: ConnectionState;
   desktopCapabilities?: DesktopCapabilities | null;
@@ -46,8 +71,23 @@ export interface LocalServerSettingsPanelProps {
   pushEnabled?: boolean;
   onPushStateChanged?: (enabled: boolean) => void;
   onConnectLocal?: (serverUrl: string, token: string) => Promise<void>;
+  onServerVersionUpdated?: (serverVersion: string) => void;
+  initialUpdateModel?: ServerUpdateModel;
   clientVersion?: string;
   revision?: number;
+}
+
+function formatPublishedAt(raw?: string | null): string | null {
+  if (!raw) return null;
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  return date.toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function connectionStateLabel(state?: ConnectionState): {
@@ -72,6 +112,7 @@ function connectionStateLabel(state?: ConnectionState): {
 
 export function LocalServerSettingsPanel({
   client,
+  principal,
   serverInfo,
   connectionState,
   desktopCapabilities,
@@ -79,10 +120,30 @@ export function LocalServerSettingsPanel({
   pushEnabled,
   onPushStateChanged,
   onConnectLocal,
+  onServerVersionUpdated,
+  initialUpdateModel,
   clientVersion = "0.1.0",
   revision = 0,
 }: LocalServerSettingsPanelProps) {
   const desktopHosted = isTauriDesktop() && !isTauriMobile();
+  const canManageSpace = Boolean(
+    principal && roleCan(principal.role, "manage_space")
+  );
+
+  const [updateModel, setUpdateModel] = useState<ServerUpdateModel>(() => {
+    if (initialUpdateModel) return initialUpdateModel;
+    return (
+      getTrackedServerUpdateSnapshot(client.serverUrl)?.model ??
+      createInitialServerUpdateModel()
+    );
+  });
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [localInfo, setLocalInfo] = useState<LocalServerInfo | null>(null);
   const [localConfig, setLocalConfig] = useState<LocalServerConfig | null>(null);
@@ -141,6 +202,58 @@ export function LocalServerSettingsPanel({
   useEffect(() => {
     void refreshLocal();
   }, [refreshLocal, revision]);
+
+  useEffect(() => {
+    if (initialUpdateModel) return;
+    let active = true;
+    const unsubscribe = subscribeServerUpdate(client.serverUrl, (nextModel) => {
+      if (active && mountedRef.current) {
+        setUpdateModel(nextModel);
+      }
+    });
+    const tracked = getTrackedServerUpdateSnapshot(client.serverUrl);
+    if (tracked && (tracked.inFlight || tracked.postUpdateRecovery)) {
+      setUpdateModel(tracked.model);
+    }
+    void hydrateTrackedServerUpdate(client, createInitialServerUpdateModel()).then(
+      (hydrated) => {
+        if (active && mountedRef.current) {
+          setUpdateModel(hydrated);
+        }
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [client, initialUpdateModel]);
+
+  const handleCheckServerUpdate = async () => {
+    const next = await startTrackedCheckServerUpdate(client, updateModel);
+    if (mountedRef.current) {
+      setUpdateModel(next);
+    }
+  };
+
+  const handleApplyServerUpdate = async () => {
+    if (!canManageSpace) return;
+    const next = await startTrackedApplyServerUpdate(client, updateModel, {
+      desktopHosted,
+      localInfo,
+      restartLocalServer,
+      loadProfileTokenFromKeychain,
+      onConnectLocal,
+      onLocalInfoUpdated: (info) => {
+        if (mountedRef.current) {
+          setLocalInfo(info);
+        }
+      },
+      onServerVersionUpdated,
+    });
+    if (mountedRef.current) {
+      setUpdateModel(next);
+    }
+  };
 
   const handleCopyText = async (key: string, text: string) => {
     const ok = await copyTextToClipboard(text);
@@ -231,6 +344,36 @@ export function LocalServerSettingsPanel({
     try {
       const info = await restartLocalServer();
       setLocalInfo(info);
+      if (updateModel.uiState === "restart_required") {
+        const recovered: ServerUpdateModel = {
+          ...updateModel,
+          uiState: "up_to_date",
+          info: updateModel.info
+            ? {
+                ...updateModel.info,
+                current_version: info.version,
+                latest_version: info.version,
+                state: "up_to_date",
+                update_available: false,
+                can_apply: false,
+                checked_at: Date.now(),
+              }
+            : null,
+          error: null,
+          errorPhase: null,
+          notice: `服务端已更新至 ${formatVersionLabel(info.version)} 并重启生效`,
+          hasChecked: true,
+        };
+        markPostUpdateRecovery(client.serverUrl, recovered);
+        setUpdateModel(recovered);
+      }
+      if (onConnectLocal) {
+        const token = await loadProfileTokenFromKeychain(info.profileId);
+        if (token) {
+          await onConnectLocal(info.serverUrl, token);
+        }
+      }
+      onServerVersionUpdated?.(info.version);
       if (showLogs) {
         setLogs(await readLocalServerLogs(80));
       }
@@ -277,11 +420,22 @@ export function LocalServerSettingsPanel({
   };
 
   const conn = connectionStateLabel(connectionState);
+  const updateChip = getServerUpdateChip(updateModel);
+  const showApplyBtn = shouldShowApplyButton(updateModel);
+  const applyDisabledReason = getApplyButtonDisabledReason(
+    updateModel,
+    canManageSpace
+  );
+  const checkDisabled = isCheckButtonDisabled(updateModel);
+  const releaseTag =
+    updateModel.info?.latest_tag ||
+    formatVersionLabel(updateModel.info?.latest_version);
+  const publishedLabel = formatPublishedAt(updateModel.info?.published_at);
 
   return (
     <div className="settings-section-stack" id="settings-app-panel">
       {/* 1. Connection status & version */}
-      <div className="settings-card">
+      <div className="settings-card" id="settings-version-card">
         <div className="settings-card-head">
           <div>
             <h3 className="settings-card-title">
@@ -292,10 +446,15 @@ export function LocalServerSettingsPanel({
               当前客户端、所连空间服务端与通信协议状态概览。
             </p>
           </div>
-          <span className={`chip ${conn.tone}`}>
-            <Wifi size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-            {conn.label}
-          </span>
+          <div className="settings-card-chips">
+            <span id="server-update-chip" className={`chip ${updateChip.tone}`}>
+              {updateChip.label}
+            </span>
+            <span className={`chip ${conn.tone}`}>
+              <Wifi size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
+              {conn.label}
+            </span>
+          </div>
         </div>
 
         <div className="settings-kv-grid">
@@ -326,6 +485,116 @@ export function LocalServerSettingsPanel({
               {client.mode === "mock" ? "Mock 演示" : "HTTP/WS"}
             </strong>
           </div>
+        </div>
+
+        <div className="server-update-panel">
+          {updateModel.hasChecked &&
+            updateModel.info &&
+            (releaseTag || updateModel.info.release_url || publishedLabel) && (
+              <div className="server-update-meta" id="server-update-meta">
+                {releaseTag && (
+                  <span className="server-update-meta-tag input-mono">
+                    最新版本：{releaseTag}
+                  </span>
+                )}
+                {publishedLabel && (
+                  <span className="server-update-meta-time">
+                    发布时间：{publishedLabel}
+                  </span>
+                )}
+                {isSafeHttpUrl(updateModel.info.release_url) && (
+                  <a
+                    className="server-update-release-link"
+                    href={updateModel.info.release_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>GitHub Release</span>
+                    <ExternalLink size={11} />
+                  </a>
+                )}
+              </div>
+            )}
+
+          <div className="settings-action-row">
+            <button
+              type="button"
+              id="check-server-update-btn"
+              className="btn btn-sm"
+              disabled={checkDisabled}
+              onClick={() => void handleCheckServerUpdate()}
+            >
+              <RefreshCw
+                size={12}
+                className={updateModel.uiState === "checking" ? "spin" : undefined}
+              />
+              <span>检查更新</span>
+            </button>
+
+            {showApplyBtn && (
+              <button
+                type="button"
+                id="apply-server-update-btn"
+                className="btn btn-primary btn-sm"
+                disabled={Boolean(applyDisabledReason)}
+                title={
+                  applyDisabledReason ??
+                  "从 GitHub Release 下载校验更新包并重启生效"
+                }
+                onClick={() => void handleApplyServerUpdate()}
+              >
+                <Download size={12} />
+                <span>更新服务端</span>
+              </button>
+            )}
+
+            {updateModel.uiState === "restart_required" &&
+              desktopHosted &&
+              localInfo && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={localBusy}
+                  onClick={() => void handleRestartLocal()}
+                >
+                  <RefreshCw size={12} />
+                  <span>立即重启生效</span>
+                </button>
+              )}
+          </div>
+
+          {showApplyBtn &&
+            applyDisabledReason &&
+            updateModel.uiState !== "updating" &&
+            updateModel.uiState !== "restarting" && (
+              <p className="server-update-hint" id="server-update-blocker-hint">
+                {applyDisabledReason}
+              </p>
+            )}
+
+          {updateModel.error && (
+            <div
+              id="server-update-error"
+              className="error-banner"
+              role="alert"
+            >
+              <AlertCircle
+                size={14}
+                style={{ flexShrink: 0, marginTop: 1 }}
+              />
+              <span>{updateModel.error}</span>
+            </div>
+          )}
+
+          {updateModel.notice && !updateModel.error && (
+            <div
+              id="server-update-notice"
+              className="settings-notice-banner"
+              role="status"
+            >
+              <span>{updateModel.notice}</span>
+            </div>
+          )}
         </div>
       </div>
 

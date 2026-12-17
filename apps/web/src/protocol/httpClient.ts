@@ -11,6 +11,8 @@ import { readJson, TeamClient } from "./teamClient";
 import {
   WIRE_PROTOCOL_VERSION,
   type ApiError,
+  type ApplyServerUpdateRequest,
+  type ApplyServerUpdateResponse,
   type ApprovalDecision,
   type ApprovalId,
   type ApprovalRuleView,
@@ -62,8 +64,10 @@ import {
   type Schedule,
   type ScheduleId,
   type ScheduleRun,
+  type ServerHealthzResponse,
   type ServerInfo,
   type ServerMessage,
+  type ServerUpdateInfo,
   type SessionEvent,
   type SessionId,
   type SessionSummary,
@@ -85,11 +89,6 @@ import {
 const WS_PING_INTERVAL_MS = 25_000;
 const WS_PONG_TIMEOUT_MS = 10_000;
 const MAX_FETCH_EVENT_PAGES = 500;
-
-interface HealthResponse {
-  status: string;
-  version: string;
-}
 
 interface ListHarnessesResponse {
   harnesses: HarnessDescriptor[];
@@ -145,12 +144,9 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
     this.files = this.team?.files;
     let serverVersion = "0.1.0";
     try {
-      const res = await fetch(`${this.serverUrl}/healthz`);
-      if (res.ok) {
-        const health = (await res.json()) as Partial<HealthResponse>;
-        if (health.version) {
-          serverVersion = health.version;
-        }
+      const health = await this.checkHealthz();
+      if (health.version) {
+        serverVersion = health.version;
       }
     } catch {
       // ignore optional healthz metadata fetch failure
@@ -159,6 +155,43 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
       serverVersion,
       spaceLabel: overview?.name || "OpenMirasim Space",
     };
+  }
+
+  async checkHealthz(): Promise<ServerHealthzResponse> {
+    const res = await fetch(`${this.serverUrl}/healthz`, {
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    }
+    const body = (await res.json()) as Partial<ServerHealthzResponse>;
+    if (!body || typeof body.status !== "string" || typeof body.version !== "string") {
+      throw new Error("Invalid /healthz payload");
+    }
+    return {
+      status: body.status,
+      version: body.version,
+      ...(typeof body.api === "number" ? { api: body.api } : {}),
+    };
+  }
+
+  async getServerUpdateStatus(): Promise<ServerUpdateInfo> {
+    return this.request<ServerUpdateInfo>("/api/v1/system/update/status");
+  }
+
+  async checkServerUpdate(): Promise<ServerUpdateInfo> {
+    return this.request<ServerUpdateInfo>("/api/v1/system/update/check", {
+      method: "POST",
+    });
+  }
+
+  async applyServerUpdate(
+    req: ApplyServerUpdateRequest = { defer_restart: false }
+  ): Promise<ApplyServerUpdateResponse> {
+    return this.request<ApplyServerUpdateResponse>("/api/v1/system/update/apply", {
+      method: "POST",
+      body: JSON.stringify({ defer_restart: Boolean(req.defer_restart) }),
+    });
   }
 
   async getMe(): Promise<Principal> {

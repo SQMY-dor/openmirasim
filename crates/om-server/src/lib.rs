@@ -19,3 +19,9 @@ pub mod scheduler;
 pub mod stream;
 mod team;
 pub mod workspace;
+
+/// Effective build/runtime version of `om-server` (`OM_BUILD_VERSION` when injected at
+/// compile time, otherwise `CARGO_PKG_VERSION`).
+pub fn server_version() -> &'static str {
+    env!("OM_EFFECTIVE_VERSION")
+}

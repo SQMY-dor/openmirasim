@@ -255,14 +255,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     match arg.to_str() {
         Some("-h" | "--help") => println!("{HELP}"),
-        Some("-V" | "--version") => println!("om-server {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version") => println!("om-server {}", om_server::server_version()),
         _ => return Err("unknown argument. Run `om-server --help` for usage.".into()),
     }
     Ok(())
 }
 
+struct RespawnPlan {
+    target_bin: PathBuf,
+    override_bind: Option<String>,
+}
+
+fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(plan) = run_server()? else {
+        return Ok(());
+    };
+
+    if env_flag("OM_UPDATE_NO_RESPAWN") {
+        tracing::info!("OM_UPDATE_NO_RESPAWN=1 set; skipping respawn after self-update");
+        return Ok(());
+    }
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        tracing::info!("running under systemd (INVOCATION_ID set); exiting with code 75 for restart");
+        std::process::exit(75);
+    }
+
+    let mut cmd = std::process::Command::new(&plan.target_bin);
+    cmd.args(std::env::args_os().skip(1));
+    if let Some(bind) = &plan.override_bind {
+        cmd.env("OM_BIND", bind);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let err = cmd.exec();
+        Err(format!(
+            "failed to exec updated om-server `{}`: {err}",
+            plan.target_bin.display()
+        )
+        .into())
+    }
+
+    #[cfg(not(unix))]
+    {
+        cmd.env("OM_UPDATE_RESTART_CHILD", "1");
+        cmd.spawn().map_err(|err| {
+            format!(
+                "failed to spawn updated om-server `{}`: {err}",
+                plan.target_bin.display()
+            )
+        })?;
+        std::process::exit(0);
+    }
+}
+
+async fn bind_listener_with_restart_retry(bind_addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let retry_addr_in_use = env_flag("OM_UPDATE_RESTART_CHILD");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match TcpListener::bind(bind_addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if retry_addr_in_use
+                    && err.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[tokio::main]
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_server() -> Result<Option<RespawnPlan>, Box<dyn std::error::Error>> {
+    om_server::api::update::cleanup_stale_update_backups();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -502,6 +570,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         recordings_dir: Some(data_dir.join("pty")),
         ..Default::default()
     });
+    let (restart_tx, mut restart_rx) = tokio::sync::watch::channel::<Option<PathBuf>>(None);
     let extensions = ApiExtensions {
         remote_screens,
         push_store_path: Some(data_dir.join("push-subscriptions.json")),
@@ -512,6 +581,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         goals: Some(goal_runner),
         dispatcher: Some(dispatcher),
         hub_store_path: Some(data_dir.join("hub-registry.json")),
+        restart_tx: Some(restart_tx),
     };
 
     let allowed_hosts: Vec<String> = env_non_empty("OM_ALLOWED_HOSTS")
@@ -525,9 +595,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router_with_extensions(state, extensions).layer(
         axum::middleware::from_fn_with_state(host_policy, local_guard::guard),
     );
-    let listener = TcpListener::bind(bind_addr).await?;
+    let listener = bind_listener_with_restart_retry(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let mut announced_connect_code: Option<String> = None;
+    let mut tunnel_task = None;
     if let Some(gateway) = env_non_empty("OM_GATEWAY_URL") {
         if allow_direct_sandbox && !env_flag("OM_UNSAFE_ALLOW_DIRECT_WITH_GATEWAY") {
             return Err(
@@ -552,12 +623,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         // The tunnel arrives on loopback matching the listener's address family when bound to an
         // unspecified address, or directly to `local_addr` otherwise.
         let target = tunnel_target_addr(local_addr);
-        tokio::spawn(om_tunnel::serve_host(om_tunnel::HostConfig {
+        tunnel_task = Some(tokio::spawn(om_tunnel::serve_host(om_tunnel::HostConfig {
             gateway,
             secret,
             key,
             target,
-        }));
+        })));
     }
     if env_flag("OM_ANNOUNCE_READY") {
         // One machine-readable line for a desktop shell supervising this process.
@@ -565,7 +636,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "OM_READY {}",
             serde_json::json!({
                 "addr": local_addr.to_string(),
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": om_server::server_version(),
                 "api": om_server::api::API_VERSION,
                 "connect_code": announced_connect_code,
             })
@@ -575,6 +646,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(
         addr = %local_addr,
+        version = om_server::server_version(),
         db = %db_path.display(),
         static_dir = ?static_dir,
         allow_direct_sandbox,
@@ -584,9 +656,54 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         "om-server listening"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let mut restart_plan: Option<RespawnPlan> = None;
+    {
+        let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(false);
+        let mut serve_fut = std::pin::pin!(std::future::IntoFuture::into_future(
+            axum::serve(listener, app).with_graceful_shutdown(async move {
+                while !*drain_rx.borrow() {
+                    if drain_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        ));
+
+        tokio::select! {
+            res = &mut serve_fut => {
+                res?;
+            }
+            target_bin_opt = async {
+                tokio::select! {
+                    () = shutdown_signal() => None,
+                    bin = async {
+                        loop {
+                            if let Some(bin) = restart_rx.borrow().clone() {
+                                break bin;
+                            }
+                            if restart_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => Some(bin),
+                }
+            } => {
+                let _ = drain_tx.send(true);
+                match tokio::time::timeout(std::time::Duration::from_secs(3), &mut serve_fut).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        tracing::warn!("graceful HTTP drain timed out after 3s; forcing shutdown");
+                    }
+                }
+                if let Some(target_bin) = target_bin_opt {
+                    restart_plan = Some(RespawnPlan {
+                        target_bin,
+                        override_bind: (bind_addr.port() == 0).then(|| local_addr.to_string()),
+                    });
+                }
+            }
+        }
+    }
 
     scheduler.shutdown();
     scheduler_task.abort();
@@ -595,8 +712,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = proxy_task {
         task.abort();
     }
+    if let Some(task) = tunnel_task {
+        task.abort();
+    }
     tracing::info!("om-server shut down cleanly");
-    Ok(())
+    Ok(restart_plan)
 }
 
 /// Picks `127.0.0.1:0` for the loopback key proxy, falling back to `[::1]:0` on IPv6-only hosts
