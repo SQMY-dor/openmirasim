@@ -1,14 +1,10 @@
 import {
   CalendarClock,
   Inbox,
-  LogOut,
-  Moon,
   MessagesSquare,
-  Plug,
   Plus,
   Search,
-  Shield,
-  Sun,
+  SlidersHorizontal,
   TerminalSquare,
 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -18,6 +14,7 @@ import {
   type ServerInfo,
   type SessionSummary,
 } from "../protocol/types";
+import type { SettingsSectionId } from "../settings/types";
 
 interface SidebarProps {
   serverInfo: ServerInfo;
@@ -26,20 +23,17 @@ interface SidebarProps {
   principal: Principal | null;
   sessions: SessionSummary[];
   selectedSessionId: string | null;
-  theme: "dark" | "light";
   mobileOpen: boolean;
   collapsed?: boolean;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
-  onOpenTeamConsole: () => void;
+  onOpenSettings: (section?: SettingsSectionId) => void;
   onOpenWorkspace?: () => void;
   onOpenAttention?: () => void;
   attentionCount?: number;
+  showReminders?: boolean;
   onOpenAutomationConsole: () => void;
-  onOpenHubConsole: () => void;
   onOpenCommandPalette?: () => void;
-  onToggleTheme: () => void;
-  onDisconnect: () => void;
   onCloseMobile: () => void;
 }
 
@@ -74,20 +68,17 @@ export function Sidebar({
   principal,
   sessions,
   selectedSessionId,
-  theme,
   mobileOpen,
   collapsed = false,
   onSelectSession,
   onNewSession,
-  onOpenTeamConsole,
+  onOpenSettings,
   onOpenWorkspace,
   onOpenAttention,
   attentionCount = 0,
+  showReminders = true,
   onOpenAutomationConsole,
-  onOpenHubConsole,
   onOpenCommandPalette,
-  onToggleTheme,
-  onDisconnect,
   onCloseMobile,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
@@ -125,8 +116,8 @@ export function Sidebar({
               {serverUrl}
             </div>
           </div>
-          <div style={{ display: "flex", gap: 2 }}>
-            {onOpenCommandPalette && (
+          {onOpenCommandPalette && (
+            <div style={{ display: "flex", gap: 2 }}>
               <button
                 type="button"
                 className="icon-btn"
@@ -136,27 +127,8 @@ export function Sidebar({
               >
                 <Search size={14} />
               </button>
-            )}
-            <button
-              type="button"
-              id="workbench-theme-toggle"
-              className="icon-btn"
-              onClick={onToggleTheme}
-              aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
-            >
-              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-            </button>
-            <button
-              type="button"
-              id="disconnect-btn"
-              className="icon-btn"
-              onClick={onDisconnect}
-              aria-label="断开连接"
-              title="断开并切换服务器"
-            >
-              <LogOut size={15} />
-            </button>
-          </div>
+            </div>
+          )}
         </div>
 
         {principal && (
@@ -174,16 +146,15 @@ export function Sidebar({
             </div>
             <button
               type="button"
-              id="open-team-console-btn"
               className="btn btn-sm"
               onClick={() => {
                 onCloseMobile();
-                onOpenTeamConsole();
+                onOpenSettings("space");
               }}
-              title="成员管理、设备 Token、KeyProxy 与审计日志"
+              title="打开统一设置"
             >
-              <Shield size={12} />
-              <span>团队与安全</span>
+              <SlidersHorizontal size={12} />
+              <span>设置</span>
             </button>
           </div>
         )}
@@ -193,36 +164,23 @@ export function Sidebar({
         {onOpenAttention && <div className="team-entry-wrap"><button className="team-workspace-entry btn"
           id="open-attention-inbox" onClick={() => { onCloseMobile(); onOpenAttention(); }}>
           <Inbox size={16} /><span>待处理</span>
-          {attentionCount > 0 && <span className="attention-nav-count" aria-label={`${attentionCount} 项待处理`}>
+          {showReminders && attentionCount > 0 && <span className="attention-nav-count" aria-label={`${attentionCount} 项待处理`}>
             {attentionCount > 99 ? "99+" : attentionCount}
           </span>}
         </button></div>}
-        <div className="phase4-nav-bar">
+        <div className="team-entry-wrap">
           <button
             type="button"
             id="open-automation-console-btn"
-            className="btn btn-sm"
+            className="team-workspace-entry btn"
             onClick={() => {
               onCloseMobile();
               onOpenAutomationConsole();
             }}
             title="Schedules 定时任务、Goals 目标循环与跨会话派发"
           >
-            <CalendarClock size={12} />
+            <CalendarClock size={15} />
             <span>编排与定时</span>
-          </button>
-          <button
-            type="button"
-            id="open-hub-console-btn"
-            className="btn btn-sm"
-            onClick={() => {
-              onCloseMobile();
-              onOpenHubConsole();
-            }}
-            title="Space / Workspace 两级 MCP Hub 与 Skills 生命周期"
-          >
-            <Plug size={12} />
-            <span>MCP &amp; Skills</span>
           </button>
         </div>
 

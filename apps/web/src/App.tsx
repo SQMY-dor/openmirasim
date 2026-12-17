@@ -1,8 +1,6 @@
 import {
   Activity,
   AlertCircle,
-  Bell,
-  BellRing,
   Columns2,
   GitCompare,
   Menu,
@@ -18,7 +16,6 @@ import { useAttentionBadge } from "./components/AttentionInbox";
 import { Composer } from "./components/Composer";
 import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
-import { HubConsole } from "./components/HubConsole";
 import { MobileNav, type MobileTab } from "./components/MobileNav";
 import {
   applyDeviceInfo,
@@ -35,7 +32,6 @@ import { sessionDraft } from "./components/sessionDraft";
 import { SplitWorkbench } from "./components/SplitWorkbench";
 import { readSplitLayout, saveSplitLayout, sessionPreferenceKey, visibleSplitSessions } from "./components/splitLayout";
 import { sessionDisplayTitle, Sidebar } from "./components/Sidebar";
-import { TeamConsole } from "./components/TeamConsole";
 import { hasJoinInProgress, invitationCode } from "./components/JoinSpace";
 import { SessionSharing, useSessionAccess } from "./components/SessionSharing";
 import { useTeamUpdates } from "./components/teamUpdates";
@@ -58,9 +54,24 @@ import {
   updateTrayBadge,
   type DesktopCapabilities,
 } from "./desktop/tauriBridge";
-import { parseRoute, scrubLegacyQueryParams, serializeRoute } from "./router/routes";
+import { parseRoute, scrubLegacyQueryParams, serializeRoute, type ProjectSection } from "./router/routes";
+import {
+  loadLanguagePreference,
+  loadRailPreferences,
+  resetRailPreferences,
+  saveLanguagePreference,
+  saveRailPreferences,
+  SettingsModal,
+  togglePinnedRailItem,
+  type AppLanguage,
+  type RailItemId,
+  type RailPreferences,
+  type SettingsSectionId,
+} from "./settings";
+import { AppRail, RightUtilityRail } from "./shell/AppRail";
 import { CommandPalette } from "./shell/CommandPalette";
 import { DesktopTitlebar } from "./shell/DesktopTitlebar";
+import { ShortcutsModal } from "./shell/ShortcutsModal";
 import { TopPillNav } from "./shell/TopPillNav";
 import { useKeybindings } from "./shell/useKeybindings";
 import type { OpenMirasimClient } from "./protocol/client";
@@ -86,8 +97,6 @@ import {
   type WorkspaceSummary,
 } from "./protocol/types";
 import {
-  disableApprovalPush,
-  enableApprovalPush,
   notifyPendingApproval,
   readPushPreference,
   registerServiceWorker,
@@ -147,6 +156,11 @@ function connectionBadge(state: ConnectionState, lastSeq: number): {
   }
 }
 
+function projectSectionToEntry(section?: ProjectSection): WorkspaceEntry {
+  if (!section || section === "rooms") return "room";
+  return section;
+}
+
 export function App() {
   // Follows the device's light or dark mode until the member picks one.
   const deviceTheme = useDeviceTheme();
@@ -172,11 +186,16 @@ export function App() {
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [worktreeOpen, setWorktreeOpen] = useState(false);
-  const [teamConsoleOpen, setTeamConsoleOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("appearance");
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [railPrefs, setRailPrefs] = useState<RailPreferences>(loadRailPreferences);
+  const [language, setLanguage] = useState<AppLanguage>(loadLanguagePreference);
+  const [savedProfiles, setSavedProfiles] = useState<ServerProfile[]>([]);
   const [workspaceEntry, setWorkspaceEntry] = useState<WorkspaceEntry | null>(null);
+  const [workspaceInitialRoomId, setWorkspaceInitialRoomId] = useState<string | undefined>(undefined);
   const [workspaceNavSeq, setWorkspaceNavSeq] = useState(0);
   const [automationConsoleOpen, setAutomationConsoleOpen] = useState(false);
-  const [hubConsoleOpen, setHubConsoleOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [creatingSession, setCreatingSession] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -245,14 +264,60 @@ export function App() {
     else if (turnId) setHighlightedTurn({ sessionId: id, turnId });
   }, [client, openSingleSession]);
 
-  const enterWorkspace = useCallback((entry: WorkspaceEntry) => {
+  const enterWorkspace = useCallback((entry: WorkspaceEntry, roomId?: string) => {
     setWorkspaceEntry(entry);
+    setWorkspaceInitialRoomId(roomId);
     setWorkspaceNavSeq((n) => n + 1);
     setWorktreeOpen(false);
     setInspectorOpen(false);
     setBranchTarget(null);
     if (entry === "attention") refreshAttention();
   }, [refreshAttention]);
+
+  const openSettings = useCallback((section: SettingsSectionId = "appearance") => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
+
+  const refreshSavedProfiles = useCallback(() => {
+    void listServerProfiles()
+      .then(setSavedProfiles)
+      .catch(() => setSavedProfiles([]));
+  }, []);
+
+  useEffect(() => {
+    refreshSavedProfiles();
+  }, [client, refreshSavedProfiles]);
+
+  const updateRailPrefs = useCallback((next: RailPreferences) => {
+    saveRailPreferences(next);
+    setRailPrefs(next);
+  }, []);
+
+  const handleTogglePin = useCallback((id: RailItemId) => {
+    setRailPrefs((prev) => {
+      const next = togglePinnedRailItem(prev, id);
+      saveRailPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleReminders = useCallback((enabled: boolean) => {
+    setRailPrefs((prev) => {
+      const next: RailPreferences = { ...prev, showReminders: enabled };
+      saveRailPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetRail = useCallback(() => {
+    setRailPrefs(resetRailPreferences());
+  }, []);
+
+  const handleChangeLanguage = useCallback((next: AppLanguage) => {
+    saveLanguagePreference(next);
+    setLanguage(next);
+  }, []);
 
   useEffect(() => {
     void registerServiceWorker();
@@ -352,11 +417,20 @@ export function App() {
           nextClient.team && me && !hasSessionLink
             ? parsedLoc.route?.pillar === "home"
               ? "attention"
-              : parsedLoc.route?.pillar === "projects" || hasJoinInProgress()
-                ? "room"
-                : null
+              : parsedLoc.route?.pillar === "projects"
+                ? projectSectionToEntry(parsedLoc.route.section)
+                : hasJoinInProgress()
+                  ? "room"
+                  : null
             : null;
         setWorkspaceEntry(initialWorkspace);
+        setWorkspaceInitialRoomId(
+          parsedLoc.route?.pillar === "projects" ? parsedLoc.route.roomId : undefined
+        );
+        if (parsedLoc.route?.pillar === "settings") {
+          setSettingsSection(parsedLoc.route.section ?? "appearance");
+          setSettingsOpen(true);
+        }
         setHighlightedApprovalId(chatRoute?.approvalId ?? null);
         setHarnesses(harnessList);
         setWorkspaces(workspaceList);
@@ -455,16 +529,9 @@ export function App() {
     });
   }, [bootstrapClient]);
 
-  const handleDisconnect = useCallback(() => {
+  const resetLiveWorkbenchState = useCallback(() => {
     bootstrapGenRef.current += 1;
     remoteScreenGenRef.current += 1;
-    try {
-      window.localStorage.removeItem(AUTH_STORAGE_KEY);
-      window.localStorage.removeItem(ACTIVE_SESSION_KEY);
-      if (activeKey) window.localStorage.removeItem(activeKey);
-    } catch {
-      // ignore
-    }
     setClient(null);
     setServerInfo(null);
     setPrincipal(null);
@@ -473,10 +540,11 @@ export function App() {
     setSelectedSessionId(null);
     setWorktreeOpen(false);
     setInspectorOpen(false);
-    setTeamConsoleOpen(false);
+    setSettingsOpen(false);
+    setShortcutsOpen(false);
     setWorkspaceEntry(null);
+    setWorkspaceInitialRoomId(undefined);
     setAutomationConsoleOpen(false);
-    setHubConsoleOpen(false);
     setCommandPaletteOpen(false);
     setNewModalOpen(false);
     setStageView("chat");
@@ -490,7 +558,23 @@ export function App() {
     setReconnectCount(0);
     setResyncCount(0);
     setHeadSeq(0);
-  }, [activeKey]);
+  }, []);
+
+  const handleManageSpaces = useCallback(() => {
+    // Open ConnectView / space profile switcher without wiping saved credentials or active session memory.
+    resetLiveWorkbenchState();
+  }, [resetLiveWorkbenchState]);
+
+  const handleDisconnect = useCallback(() => {
+    try {
+      window.localStorage.removeItem(AUTH_STORAGE_KEY);
+      window.localStorage.removeItem(ACTIVE_SESSION_KEY);
+      if (activeKey) window.localStorage.removeItem(activeKey);
+    } catch {
+      // ignore
+    }
+    resetLiveWorkbenchState();
+  }, [activeKey, resetLiveWorkbenchState]);
 
   const selectedSession = useMemo(
     () => sessions.find((s) => s.id === selectedSessionId) ?? null,
@@ -576,11 +660,18 @@ export function App() {
       const parsed = parseRoute(window.location);
       if (parsed.joinInvite || !parsed.route) return;
       const r = parsed.route;
-      if (r.pillar === "home") {
+      if (r.pillar === "settings") {
+        openSettings(r.section ?? "appearance");
+      } else if (r.pillar === "home") {
+        setSettingsOpen(false);
         if (client.team && principal) enterWorkspace("attention");
       } else if (r.pillar === "projects") {
-        if (client.team && principal) enterWorkspace("room");
+        setSettingsOpen(false);
+        if (client.team && principal) {
+          enterWorkspace(projectSectionToEntry(r.section), r.roomId);
+        }
       } else {
+        setSettingsOpen(false);
         const targetId = r.sessionId ?? selectedSessionId;
         setWorkspaceEntry(null);
         if (r.action === "new" && canManageSession) {
@@ -615,7 +706,7 @@ export function App() {
       unsubscribe();
       window.removeEventListener("hashchange", onHashChange);
     };
-  }, [client, principal, canManageSession, canResolveApproval, enterWorkspace, openSingleSession, selectedSessionId]);
+  }, [client, principal, canManageSession, canResolveApproval, enterWorkspace, openSettings, openSingleSession, selectedSessionId]);
 
   // Fetch remote-screen takeover metadata only for members permitted to control sessions.
   const refreshRemoteScreen = useCallback(
@@ -876,35 +967,6 @@ export function App() {
     [client, refreshAttention]
   );
 
-  const handleTogglePush = useCallback(async () => {
-    if (!client) return;
-    if (pushEnabled) {
-      const res = await disableApprovalPush(client);
-      setPushEnabled(false);
-      if (!res.ok) {
-        setStreamError(res.detail);
-      }
-      return;
-    }
-    const res = await enableApprovalPush(client);
-    setPushEnabled(res.ok);
-    if (!res.ok) {
-      setStreamError(res.detail);
-    }
-  }, [client, pushEnabled]);
-
-  const handleSimulateDrop = useCallback(async () => {
-    if (!client?.simulateNetworkDrop || !selectedSessionId || simulatingDrop) {
-      return;
-    }
-    setSimulatingDrop(true);
-    try {
-      await client.simulateNetworkDrop(selectedSessionId);
-    } finally {
-      setSimulatingDrop(false);
-    }
-  }, [client, selectedSessionId, simulatingDrop]);
-
   const pendingApprovalCount = useMemo(
     () =>
       projection?.items.reduce((acc, it) => {
@@ -919,6 +981,75 @@ export function App() {
   }, [pendingApprovalCount]);
 
   const teamTabs = Boolean(client?.team && principal);
+
+  const handleSimulateDrop = useCallback(async () => {
+    if (!client?.simulateNetworkDrop || !selectedSessionId || simulatingDrop) {
+      return;
+    }
+    setSimulatingDrop(true);
+    try {
+      await client.simulateNetworkDrop(selectedSessionId);
+    } finally {
+      setSimulatingDrop(false);
+    }
+  }, [client, selectedSessionId, simulatingDrop]);
+
+  const selectRailNav = useCallback(
+    (id: RailItemId) => {
+      switch (id) {
+        case "sessions":
+          setSettingsOpen(false);
+          setWorkspaceEntry(null);
+          break;
+        case "messages":
+          setSettingsOpen(false);
+          if (teamTabs) enterWorkspace("room");
+          else setWorkspaceEntry(null);
+          break;
+        case "members":
+          openSettings("space");
+          break;
+        case "issues":
+          setSettingsOpen(false);
+          if (teamTabs) enterWorkspace("issues");
+          break;
+        case "plugins":
+          openSettings("plugins");
+          break;
+        case "workspaces":
+          if (teamTabs) {
+            setSettingsOpen(false);
+            enterWorkspace("git-review");
+          } else {
+            openSettings("space");
+          }
+          break;
+        case "files":
+          setSettingsOpen(false);
+          if (teamTabs) enterWorkspace("files");
+          break;
+        case "automation":
+          setSettingsOpen(false);
+          if (teamTabs) enterWorkspace("automation");
+          else setAutomationConsoleOpen(true);
+          break;
+      }
+    },
+    [teamTabs, enterWorkspace, openSettings]
+  );
+
+  const handleOpenAssistantChat = useCallback(
+    async (assistantId: string) => {
+      if (!client?.team) return;
+      try {
+        const room = await client.team.mira(assistantId);
+        enterWorkspace("room", room.id);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : "无法打开助手对话");
+      }
+    },
+    [client, enterWorkspace]
+  );
 
   const selectPillar = useCallback(
     (tab: MobileTab) => {
@@ -1006,6 +1137,7 @@ export function App() {
   useKeybindings({
     enabled: Boolean(client && serverInfo),
     onCommandPalette: () => setCommandPaletteOpen((v) => !v),
+    onOpenSettings: () => setSettingsOpen((v) => !v),
     onPillar: selectPillar,
     onToggleSplit: toggleSplitView,
     onToggleTerminal: toggleTerminalView,
@@ -1019,20 +1151,20 @@ export function App() {
       setCommandPaletteOpen(false);
       return true;
     }
+    if (shortcutsOpen) {
+      setShortcutsOpen(false);
+      return true;
+    }
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return true;
+    }
     if (newModalOpen) {
       setNewModalOpen(false);
       return true;
     }
-    if (teamConsoleOpen) {
-      setTeamConsoleOpen(false);
-      return true;
-    }
     if (automationConsoleOpen) {
       setAutomationConsoleOpen(false);
-      return true;
-    }
-    if (hubConsoleOpen) {
-      setHubConsoleOpen(false);
       return true;
     }
     if (branchTarget) {
@@ -1087,13 +1219,14 @@ export function App() {
           connected={Boolean(client && serverInfo)}
           spaceLabel={serverInfo?.spaceLabel}
           serverUrl={client?.serverUrl}
-          pendingApprovals={pendingApprovalCount + attentionCount}
+          pendingApprovals={railPrefs.showReminders ? pendingApprovalCount + attentionCount : 0}
           onOpenCommandPalette={
             client && serverInfo ? () => setCommandPaletteOpen(true) : undefined
           }
           onOpenAttention={
             teamTabs ? () => enterWorkspace("attention") : undefined
           }
+          onOpenSettings={client && serverInfo ? openSettings : undefined}
           onConnectLocal={async (url, token) => {
             await handleConnectServer(url, token);
           }}
@@ -1149,6 +1282,26 @@ export function App() {
   const badge = connectionBadge(connectionState, activeSeq);
 
   const mobileTab: MobileTab = !workspaceEntry ? "chat" : workspaceEntry === "attention" ? "home" : "projects";
+  const visibleAttentionCount = railPrefs.showReminders ? attentionCount : 0;
+
+  const activeRailNav: RailItemId | null = (() => {
+    if (settingsOpen) {
+      if (settingsSection === "plugins") return "plugins";
+      if (settingsSection === "space") return "members";
+    }
+    if (automationConsoleOpen) return "automation";
+    if (!workspaceEntry) return "sessions";
+    if (workspaceEntry === "room" || workspaceEntry === "attention" || workspaceEntry === "discussions") {
+      return "messages";
+    }
+    if (workspaceEntry === "issues" || workspaceEntry === "tasks" || workspaceEntry === "board") {
+      return "issues";
+    }
+    if (workspaceEntry === "files" || workspaceEntry === "artifacts") return "files";
+    if (workspaceEntry === "git-review") return "workspaces";
+    if (workspaceEntry === "automation") return "automation";
+    return "messages";
+  })();
 
   const desktopTopNav = (
     <TopPillNav
@@ -1156,9 +1309,9 @@ export function App() {
       active={mobileTab}
       displayName={principal?.display_name ?? null}
       teamTabs={teamTabs}
-      attentionCount={attentionCount}
+      attentionCount={visibleAttentionCount}
       onSelect={selectPillar}
-      onAvatar={() => setTeamConsoleOpen(true)}
+      onAvatar={() => openSettings("account")}
       onOpenCommandPalette={() => setCommandPaletteOpen(true)}
     />
   );
@@ -1169,7 +1322,7 @@ export function App() {
         active={mobileTab}
         displayName={principal?.display_name ?? null}
         teamTabs={teamTabs}
-        attentionCount={attentionCount}
+        attentionCount={visibleAttentionCount}
         menuLabel={workspaceEntry ? "打开空间导航" : "打开会话列表"}
         onSelect={selectPillar}
         onMenu={() => {
@@ -1179,20 +1332,47 @@ export function App() {
             setMobileSidebarOpen((v) => !v);
           }
         }}
-        onAvatar={() => setTeamConsoleOpen(true)}
+        onAvatar={() => openSettings("account")}
       />
+      <AppRail
+        activeNav={activeRailNav}
+        railPrefs={railPrefs}
+        spaceName={serverInfo.spaceLabel}
+        hostSubtitle={client.serverUrl}
+        role={principal?.role}
+        version={serverInfo.serverVersion}
+        currentServerUrl={client.serverUrl}
+        profiles={savedProfiles}
+        displayName={principal?.display_name ?? "当前成员"}
+        accountSubtitle={
+          principal
+            ? `${principal.role.toUpperCase()} · ${serverInfo.spaceLabel}`
+            : serverInfo.spaceLabel
+        }
+        unreadCount={attentionCount + pendingApprovalCount}
+        onSelectNav={selectRailNav}
+        onTogglePin={handleTogglePin}
+        onToggleReminders={handleToggleReminders}
+        onResetRail={handleResetRail}
+        onOpenSettings={openSettings}
+        onSelectProfile={(p) => void handleSwitchProfile(p)}
+        onManageSpaces={handleManageSpaces}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onDisconnect={handleDisconnect}
+        onRequestProfiles={refreshSavedProfiles}
+      />
+      <div className="workbench-body">
       {workspaceEntry && client.team && principal ? <TeamWorkspace
         api={client.team} client={client} principal={principal} harnesses={harnesses}
         workspaces={workspaces} sessions={sessions} revision={teamRevision} reconnecting={teamReconnecting}
-        theme={theme} spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry} navSeq={workspaceNavSeq}
+        spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry} initialRoomId={workspaceInitialRoomId} navSeq={workspaceNavSeq}
         onViewChange={setWorkspaceEntry}
         drawerToggleRef={teamDrawerToggleRef}
         backHandlerRef={teamBackHandlerRef}
         desktopTopNav={desktopTopNav}
-        onOpenHub={() => setHubConsoleOpen(true)}
+        onOpenSettings={openSettings}
         onWorkbench={() => setWorkspaceEntry(null)} onSession={openWorkspaceSession}
-        attentionCount={attentionCount} onAttentionChange={refreshAttention}
-        onSecurity={() => setTeamConsoleOpen(true)} onDisconnect={handleDisconnect} onToggleTheme={toggleTheme}
+        attentionCount={attentionCount} showReminders={railPrefs.showReminders} onAttentionChange={refreshAttention}
       /> : <>
       <Sidebar
         serverInfo={serverInfo}
@@ -1201,20 +1381,17 @@ export function App() {
         principal={principal}
         sessions={sessions}
         selectedSessionId={selectedSessionId}
-        theme={theme}
         mobileOpen={mobileSidebarOpen}
         collapsed={sidebarCollapsed}
         onSelectSession={stageView === "split" ? openSingleSession : setSelectedSessionId}
         onNewSession={() => setNewModalOpen(true)}
-        onOpenTeamConsole={() => setTeamConsoleOpen(true)}
+        onOpenSettings={openSettings}
         onOpenWorkspace={client.team && principal ? () => enterWorkspace("room") : undefined}
         onOpenAttention={client.team && principal ? () => enterWorkspace("attention") : undefined}
         attentionCount={attentionCount}
+        showReminders={railPrefs.showReminders}
         onOpenAutomationConsole={() => setAutomationConsoleOpen(true)}
-        onOpenHubConsole={() => setHubConsoleOpen(true)}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        onToggleTheme={toggleTheme}
-        onDisconnect={handleDisconnect}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
@@ -1370,21 +1547,6 @@ export function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              id="toggle-push-btn"
-              className={`icon-btn ${pushEnabled ? "active" : ""}`}
-              onClick={() => void handleTogglePush()}
-              aria-label="切换 PWA 审批推送提醒"
-              title={
-                pushEnabled
-                  ? "PWA 审批推送提醒已开启（点击关闭）"
-                  : "开启 PWA 审批推送提醒"
-              }
-            >
-              {pushEnabled ? <BellRing size={16} /> : <Bell size={16} />}
-            </button>
-
             {selectedSession && (
               <button
                 type="button"
@@ -1516,6 +1678,16 @@ export function App() {
         </>}
       </main>
       </>}
+      </div>
+      <RightUtilityRail
+        activeNav={activeRailNav}
+        showReminders={railPrefs.showReminders}
+        unreadCount={attentionCount + pendingApprovalCount}
+        onSelectNav={selectRailNav}
+        onToggleReminders={handleToggleReminders}
+        onOpenSettings={openSettings}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
 
       <WorktreeDrawer
         open={worktreeOpen}
@@ -1552,16 +1724,6 @@ export function App() {
         onCreate={handleCreateSession}
       />
 
-      <TeamConsole
-        open={teamConsoleOpen}
-        revision={teamRevision}
-        client={client}
-        principal={principal}
-        onClose={() => setTeamConsoleOpen(false)}
-        onPushStateChanged={setPushEnabled}
-        onSelfTokenRevoked={handleDisconnect}
-      />
-
       <AutomationConsole
         open={automationConsoleOpen}
         client={client}
@@ -1578,17 +1740,51 @@ export function App() {
         }}
       />
 
-      <HubConsole
-        open={hubConsoleOpen}
+      <SettingsModal
+        open={settingsOpen}
+        activeSection={settingsSection}
+        onSelectSection={setSettingsSection}
+        onClose={() => setSettingsOpen(false)}
         client={client}
         principal={principal}
+        serverInfo={serverInfo}
+        connectionState={connectionState}
+        harnesses={harnesses}
         workspaces={workspaces}
-        onClose={() => setHubConsoleOpen(false)}
+        onRegisterWorkspace={handleRegisterWorkspace}
+        onWorkspacesChanged={setWorkspaces}
+        themeChoice={themeChoice}
+        resolvedTheme={theme}
+        onChangeTheme={setThemeChoice}
+        railPrefs={railPrefs}
+        onChangeRailPrefs={updateRailPrefs}
+        onResetRailPrefs={handleResetRail}
+        language={language}
+        onChangeLanguage={handleChangeLanguage}
+        pushEnabled={pushEnabled}
+        onPushStateChanged={setPushEnabled}
+        desktopCapabilities={desktopCaps}
+        onCloseToTrayChanged={(enabled) =>
+          setDesktopCaps((prev) => (prev ? { ...prev, closeToTray: enabled } : prev))
+        }
+        onConnectLocal={async (url, token) => {
+          await handleConnectServer(url, token);
+        }}
+        onOpenAssistantChat={
+          client.team ? (assistantId) => void handleOpenAssistantChat(assistantId) : undefined
+        }
+        onDisconnect={handleDisconnect}
+        onSelfTokenRevoked={handleDisconnect}
+        revision={teamRevision}
+      />
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
       />
 
       <CommandPalette
         open={commandPaletteOpen}
-        theme={theme}
         teamTabs={teamTabs}
         canCreateSession={canManageSession}
         hasSelectedSession={Boolean(selectedSessionId)}
@@ -1605,10 +1801,9 @@ export function App() {
         onToggleTerminal={toggleTerminalView}
         onToggleWorktree={toggleWorktreeDrawer}
         onToggleInspector={toggleInspectorDrawer}
-        onOpenHubConsole={() => setHubConsoleOpen(true)}
         onOpenAutomationConsole={() => setAutomationConsoleOpen(true)}
-        onOpenTeamConsole={() => setTeamConsoleOpen(true)}
-        onToggleTheme={toggleTheme}
+        onOpenSettings={openSettings}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onSelectProfile={(p) => void handleSwitchProfile(p)}
       />
     </div>

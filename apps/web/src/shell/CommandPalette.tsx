@@ -1,29 +1,36 @@
 import {
   Activity,
+  Bot,
+  Building2,
   CalendarClock,
+  ChartNoAxesColumnIncreasing,
   Columns2,
   GitCompare,
   Home,
+  Layers3,
+  Lightbulb,
   MessageSquare,
   MessagesSquare,
-  Moon,
+  Palette,
   Plug,
   Plus,
   Search,
   Server,
+  Settings2,
   Shield,
-  Sun,
   Terminal as TermIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { sessionDisplayTitle } from "../components/Sidebar";
 import { listServerProfiles } from "../desktop/tauriBridge";
 import type { ServerProfile, SessionSummary } from "../protocol/types";
+import { SETTINGS_SECTIONS } from "../settings/settingsPrefs";
+import type { SettingsSectionId } from "../settings/types";
 import type { NavPillar } from "./TopPillNav";
 
 interface CommandItem {
   id: string;
-  group: "支柱" | "操作" | "会话" | "服务器 Profile";
+  group: "支柱" | "设置" | "操作" | "会话" | "服务器 Profile";
   label: string;
   subtitle?: string;
   shortcut?: string;
@@ -32,9 +39,40 @@ interface CommandItem {
   run: () => void;
 }
 
+const SETTINGS_KEYWORDS: Record<SettingsSectionId, string> = {
+  account: "account security tokens audit 账号 安全 令牌 设备 审计",
+  space: "space members invites workspaces 空间 成员 邀请 工作区 布置",
+  agents: "agents assistants harnesses acp 智能体 助手 外部",
+  models: "models subscription pools cc codex openai anthropic keyproxy 模型 订阅 池 密钥",
+  plugins: "plugins mcp skills hub tools 插件 技能 工具",
+  usage: "usage quota tokens credits billing 用量 额度 配额 套餐",
+  appearance: "appearance theme dark light language rail reminders 外观 主题 深色 浅色 语言 导航 提醒",
+  app: "app update version local server lan tray push 应用 更新 版本 本机 服务端 局域网 推送 托盘",
+};
+
+function renderSettingsIcon(section: SettingsSectionId): ReactNode {
+  switch (section) {
+    case "account":
+      return <Shield size={14} />;
+    case "space":
+      return <Building2 size={14} />;
+    case "agents":
+      return <Bot size={14} />;
+    case "models":
+      return <Layers3 size={14} />;
+    case "plugins":
+      return <Plug size={14} />;
+    case "usage":
+      return <ChartNoAxesColumnIncreasing size={14} />;
+    case "appearance":
+      return <Palette size={14} />;
+    case "app":
+      return <Settings2 size={14} />;
+  }
+}
+
 export interface CommandPaletteProps {
   open: boolean;
-  theme: "dark" | "light";
   teamTabs: boolean;
   canCreateSession: boolean;
   hasSelectedSession: boolean;
@@ -48,16 +86,14 @@ export interface CommandPaletteProps {
   onToggleTerminal: () => void;
   onToggleWorktree: () => void;
   onToggleInspector: () => void;
-  onOpenHubConsole: () => void;
   onOpenAutomationConsole: () => void;
-  onOpenTeamConsole: () => void;
-  onToggleTheme: () => void;
+  onOpenSettings: (section?: SettingsSectionId) => void;
+  onOpenShortcuts?: () => void;
   onSelectProfile?: (profile: ServerProfile) => void;
 }
 
 export function CommandPalette({
   open,
-  theme,
   teamTabs,
   canCreateSession,
   hasSelectedSession,
@@ -71,10 +107,9 @@ export function CommandPalette({
   onToggleTerminal,
   onToggleWorktree,
   onToggleInspector,
-  onOpenHubConsole,
   onOpenAutomationConsole,
-  onOpenTeamConsole,
-  onToggleTheme,
+  onOpenSettings,
+  onOpenShortcuts,
   onSelectProfile,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -185,15 +220,6 @@ export function CommandPalette({
         run: onToggleInspector,
       },
       {
-        id: "action-hub",
-        group: "操作",
-        label: "MCP & Skills",
-        subtitle: "打开 Space / Workspace 两级 MCP Hub 与 Skills",
-        keywords: "mcp skills hub tools plugins",
-        icon: <Plug size={14} />,
-        run: onOpenHubConsole,
-      },
-      {
         id: "action-automation",
         group: "操作",
         label: "自动化编排",
@@ -201,26 +227,33 @@ export function CommandPalette({
         keywords: "automation schedules goals dispatches 定时",
         icon: <CalendarClock size={14} />,
         run: onOpenAutomationConsole,
-      },
-      {
-        id: "action-security",
-        group: "操作",
-        label: "团队与安全",
-        subtitle: "成员角色、设备 Token、KeyProxy 与审计日志",
-        keywords: "team console security members tokens audit",
-        icon: <Shield size={14} />,
-        run: onOpenTeamConsole,
-      },
-      {
-        id: "action-theme",
-        group: "操作",
-        label: "切换深浅主题",
-        subtitle: theme === "dark" ? "当前深色 · 切换为浅色" : "当前浅色 · 切换为深色",
-        keywords: "theme dark light 主题 深色 浅色",
-        icon: theme === "dark" ? <Sun size={14} /> : <Moon size={14} />,
-        run: onToggleTheme,
       }
     );
+
+    if (onOpenShortcuts) {
+      items.push({
+        id: "action-shortcuts",
+        group: "操作",
+        label: "小技巧与快捷键",
+        subtitle: "查看全局快捷键与常用工作流提示",
+        keywords: "shortcuts tips help 快捷键 技巧 帮助",
+        icon: <Lightbulb size={14} />,
+        run: onOpenShortcuts,
+      });
+    }
+
+    for (const section of SETTINGS_SECTIONS) {
+      items.push({
+        id: `settings-${section.id}`,
+        group: "设置",
+        label: `设置 · ${section.label}`,
+        subtitle: section.description,
+        shortcut: section.id === "appearance" ? "Ctrl+," : undefined,
+        keywords: `settings 设置 ${SETTINGS_KEYWORDS[section.id]}`,
+        icon: renderSettingsIcon(section.id),
+        run: () => onOpenSettings(section.id),
+      });
+    }
 
     for (const s of sessions) {
       const title = sessionDisplayTitle(s);
@@ -257,7 +290,6 @@ export function CommandPalette({
     sessions,
     selectedSessionId,
     profiles,
-    theme,
     onSelectPillar,
     onSelectSession,
     onNewSession,
@@ -265,10 +297,9 @@ export function CommandPalette({
     onToggleTerminal,
     onToggleWorktree,
     onToggleInspector,
-    onOpenHubConsole,
     onOpenAutomationConsole,
-    onOpenTeamConsole,
-    onToggleTheme,
+    onOpenSettings,
+    onOpenShortcuts,
     onSelectProfile,
   ]);
 

@@ -8,7 +8,10 @@
  *   mapped to focus-only `chat` routes (`approvalId`) and NEVER trigger automatic approval.
  */
 
-export type Pillar = "home" | "chat" | "projects";
+import { isSettingsSectionId } from "../settings/settingsPrefs";
+import type { SettingsSectionId } from "../settings/types";
+
+export type Pillar = "home" | "chat" | "projects" | "settings";
 
 export type HomeFilter =
   | "all"
@@ -23,17 +26,14 @@ export type ChatDrawer = "worktree" | "inspector";
 
 export type ProjectSection =
   | "rooms"
+  | "discussions"
+  | "board"
+  | "files"
   | "tasks"
   | "issues"
   | "artifacts"
   | "git-review"
-  | "automation"
-  | "assistants"
-  | "agents"
-  | "hub"
-  | "usage"
-  | "invites"
-  | "security";
+  | "automation";
 
 export type AppRoute =
   | {
@@ -58,6 +58,10 @@ export type AppRoute =
       issueNumber?: number;
       artifactId?: string;
       tab?: string;
+    }
+  | {
+      pillar: "settings";
+      section?: SettingsSectionId;
     };
 
 export interface LocationLike {
@@ -85,18 +89,25 @@ const HOME_FILTERS = new Set<HomeFilter>([
 
 const PROJECT_SECTIONS = new Set<ProjectSection>([
   "rooms",
+  "discussions",
+  "board",
+  "files",
   "tasks",
   "issues",
   "artifacts",
   "git-review",
   "automation",
-  "assistants",
-  "agents",
-  "hub",
-  "usage",
-  "invites",
-  "security",
 ]);
+
+/** Legacy `#/projects/<section>` URLs redirected into the unified Settings framework. */
+const LEGACY_SETTINGS_SECTIONS: Record<string, SettingsSectionId> = {
+  usage: "usage",
+  assistants: "agents",
+  agents: "agents",
+  hub: "plugins",
+  invites: "space",
+  security: "account",
+};
 
 const LEGACY_QUERY_KEYS = ["session", "focusApproval", "approve", "option"] as const;
 
@@ -184,8 +195,21 @@ function parsePathAndQuery(rawPath: string, rawSearch: string): AppRoute | null 
     };
   }
 
+  if (head === "settings") {
+    const second = segments[1];
+    const section = isSettingsSectionId(second) ? second : undefined;
+    return section ? { pillar: "settings", section } : { pillar: "settings" };
+  }
+
   if (head === "projects") {
-    const second = segments[1] as ProjectSection | undefined;
+    const rawSecond = segments[1];
+    if (rawSecond && rawSecond in LEGACY_SETTINGS_SECTIONS) {
+      return {
+        pillar: "settings",
+        section: LEGACY_SETTINGS_SECTIONS[rawSecond],
+      };
+    }
+    const second = rawSecond as ProjectSection | undefined;
     const section = second && PROJECT_SECTIONS.has(second) ? second : undefined;
     const third = segments[2];
     const threadId = params.get("thread")?.trim() || undefined;
@@ -294,6 +318,8 @@ export function serializeRoute(route: AppRoute, mode: "hash" | "history" = "hash
     if (route.approvalId) params.set("approval", route.approvalId);
     if (route.drawer) params.set("drawer", route.drawer);
     if (route.action) params.set("action", route.action);
+  } else if (route.pillar === "settings") {
+    path = route.section ? `/settings/${encodeURIComponent(route.section)}` : "/settings";
   } else {
     const section = route.section ?? "rooms";
     if (section === "rooms" && route.roomId) {

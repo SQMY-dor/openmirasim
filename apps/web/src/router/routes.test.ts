@@ -76,8 +76,18 @@ describe("SPA routes", () => {
       { pillar: "projects", section: "artifacts", artifactId: "art_9" },
       { pillar: "projects", section: "git-review" },
       { pillar: "projects", section: "automation", tab: "schedules" },
-      { pillar: "projects", section: "hub", tab: "skills" },
-      { pillar: "projects", section: "security", tab: "tokens" },
+      { pillar: "projects", section: "board" },
+      { pillar: "projects", section: "discussions" },
+      { pillar: "projects", section: "files" },
+      { pillar: "settings" },
+      { pillar: "settings", section: "account" },
+      { pillar: "settings", section: "space" },
+      { pillar: "settings", section: "agents" },
+      { pillar: "settings", section: "models" },
+      { pillar: "settings", section: "plugins" },
+      { pillar: "settings", section: "usage" },
+      { pillar: "settings", section: "appearance" },
+      { pillar: "settings", section: "app" },
     ];
 
     for (const route of cases) {
@@ -113,5 +123,28 @@ describe("SPA routes", () => {
     expect(serializeRoute({ pillar: "home", filter: "unread" }, "history")).toBe(
       "/home?filter=unread"
     );
+    expect(serializeRoute({ pillar: "settings", section: "plugins" }, "history")).toBe(
+      "/settings/plugins"
+    );
+  });
+
+  it("redirects legacy settings project sections into the unified settings pillar", () => {
+    const legacyCases: Array<[string, string]> = [
+      ["#/projects/usage", "usage"],
+      ["#/projects/assistants", "agents"],
+      ["#/projects/agents", "agents"],
+      ["#/projects/hub?tab=skills", "plugins"],
+      ["#/projects/invites", "space"],
+      ["#/projects/security?tab=tokens", "account"],
+    ];
+    for (const [hash, expectedSection] of legacyCases) {
+      expect(parseRoute({ pathname: "/", search: "", hash }).route).toEqual({
+        pillar: "settings",
+        section: expectedSection,
+      });
+    }
+    expect(parseRoute({ pathname: "/", search: "", hash: "#/settings/unknown" }).route).toEqual({
+      pillar: "settings",
+    });
   });
 });

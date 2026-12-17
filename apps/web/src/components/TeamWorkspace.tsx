@@ -1,6 +1,6 @@
 import {
-  ArrowLeft, ArrowUpRight, Bot, Cable, CalendarClock, ChartNoAxesColumnIncreasing, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, LayoutGrid, Link2, ListTodo,
-  LogOut, Menu, MessageCircle, MessagesSquare, Moon, Plug, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, UploadCloud, Users, X,
+  ArrowLeft, ArrowUpRight, Bot, CalendarClock, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, LayoutGrid, ListTodo,
+  Menu, MessageCircle, MessagesSquare, Plus, RefreshCw, SlidersHorizontal, TerminalSquare, UploadCloud, Users, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MutableRefObject, type ReactNode } from "react";
 import type { BoardCard } from "../protocol/boardClient";
@@ -8,20 +8,17 @@ import type { OpenMirasimClient } from "../protocol/client";
 import { formatBytes, type TeamFileRecord } from "../protocol/filesClient";
 import type { TeamClient, TeamMessage, TeamOverview, TeamRoom, TeamTask } from "../protocol/teamClient";
 import { roleCan, type HarnessDescriptor, type MemberRecord, type Principal, type SessionSummary, type WorkspaceSummary } from "../protocol/types";
+import type { SettingsSectionId } from "../settings/types";
 import { AgentDiscussionPanel } from "./AgentDiscussionPanel";
 import ArtifactsLibrary from "./ArtifactsLibrary";
 import AttentionInbox from "./AttentionInbox";
 import { TeamAutomations } from "./AutomationConsole";
-import { ExternalAgents } from "./ExternalAgents";
 import GitReview from "./GitReview";
 import IssuesBoard, { type IssueDraftSource } from "./IssuesBoard";
 import { QuickFileTransfer } from "./QuickFileTransfer";
 import { RoomConversation, type ThreadFocus } from "./RoomConversation";
-import { TeamAssistants } from "./TeamAssistants";
-import { TeamInvitations } from "./TeamInvitations";
 import { TeamKanban } from "./TeamKanban";
 import { TeamTasks } from "./TeamTasks";
-import UsagePlans from "./UsagePlans";
 
 const pages = {
   attention: { title: "待处理", icon: Inbox },
@@ -33,47 +30,43 @@ const pages = {
   artifacts: { title: "产物库", icon: FolderOpen },
   "git-review": { title: "Git 审阅", icon: GitCompare },
   automation: { title: "自动化", icon: CalendarClock },
-  assistants: { title: "空间助手", icon: Bot },
-  agents: { title: "Agent 共享", icon: Cable },
-  usage: { title: "用量与套餐", icon: ChartNoAxesColumnIncreasing },
-  invites: { title: "成员邀请", icon: Link2 },
 } as const;
 type Page = keyof typeof pages;
 type View = "room" | Page;
-export type WorkspaceEntry = "room" | "attention";
+export type WorkspaceEntry = View;
 
 interface WorkspaceProps {
   client: OpenMirasimClient; api: TeamClient; principal: Principal;
   harnesses: HarnessDescriptor[]; workspaces: WorkspaceSummary[]; sessions: SessionSummary[];
-  revision: number; reconnecting: boolean; theme: "dark" | "light"; spaceLabel: string;
-  initialView?: WorkspaceEntry; navSeq?: number; onViewChange?: (entry: WorkspaceEntry) => void;
-  attentionCount: number; onAttentionChange: () => void;
+  revision: number; reconnecting: boolean; spaceLabel: string;
+  initialView?: WorkspaceEntry; initialRoomId?: string; navSeq?: number; onViewChange?: (entry: WorkspaceEntry) => void;
+  attentionCount: number; showReminders?: boolean; onAttentionChange: () => void;
   drawerToggleRef?: MutableRefObject<(() => void) | null>;
   backHandlerRef?: MutableRefObject<(() => boolean) | null>;
   desktopTopNav?: ReactNode;
-  onOpenHub?: () => void;
-  onWorkbench: () => void; onSession: (id: string, turnId?: string, approvalId?: string) => Promise<void>; onSecurity: () => void;
-  onDisconnect: () => void; onToggleTheme: () => void;
+  onOpenSettings: (section?: SettingsSectionId) => void;
+  onWorkbench: () => void; onSession: (id: string, turnId?: string, approvalId?: string) => Promise<void>;
 }
 
 export function TeamWorkspace({ client, api, principal, harnesses, workspaces, sessions,
-  revision, reconnecting, theme, spaceLabel, initialView = "room", navSeq = 0, onViewChange, attentionCount, onAttentionChange,
-  drawerToggleRef, backHandlerRef, desktopTopNav, onOpenHub,
-  onWorkbench, onSession, onSecurity, onDisconnect, onToggleTheme }: WorkspaceProps) {
+  revision, reconnecting, spaceLabel, initialView = "room", initialRoomId, navSeq = 0, onViewChange, attentionCount, showReminders = true, onAttentionChange,
+  drawerToggleRef, backHandlerRef, desktopTopNav, onOpenSettings,
+  onWorkbench, onSession }: WorkspaceProps) {
   const [space, setSpace] = useState<TeamOverview | null>(null);
   const [members, setMembers] = useState<MemberRecord[]>([]);
   const [tasks, setTasks] = useState<TeamTask[]>([]);
   const [view, setView] = useState<View>(initialView);
+  const [roomId, setRoomId] = useState(initialRoomId ?? "");
   const appliedNavSeqRef = useRef(navSeq);
   useEffect(() => {
     if (navSeq === appliedNavSeqRef.current) return;
     appliedNavSeqRef.current = navSeq;
     setView(initialView);
+    if (initialRoomId) setRoomId(initialRoomId);
     setNavOpen(false);
     setAdding(null);
     setError("");
-  }, [navSeq, initialView]);
-  const [roomId, setRoomId] = useState("");
+  }, [navSeq, initialView, initialRoomId]);
   const [thread, setThread] = useState<ThreadFocus | undefined>();
   const [issueSource, setIssueSource] = useState<IssueDraftSource>();
   const [issueFocus, setIssueFocus] = useState<number>();
@@ -169,7 +162,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   }
   function selectView(next: View) {
     setView(next); setNavOpen(false); setAdding(null); setError("");
-    onViewChange?.(next === "attention" ? "attention" : "room");
+    onViewChange?.(next);
   }
   function createIssueFrom(message: TeamMessage) {
     setIssueFocus(undefined);
@@ -243,7 +236,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         selectView(page);
       }}>
       <PageIcon size={16} /><span>{title}</span>
-      {page === "attention" && attentionCount > 0 && <span className="attention-nav-count" aria-label={`${attentionCount} 项待处理`}>
+      {page === "attention" && showReminders && attentionCount > 0 && <span className="attention-nav-count" aria-label={`${attentionCount} 项待处理`}>
         {attentionCount > 99 ? "99+" : attentionCount}
       </span>}
     </button>;
@@ -294,21 +287,20 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         </form>}
         {direct.map(navButton)}
         {!direct.length && !adding && <div className="team-nav-empty">还没有私信</div>}</div>
-        <div className="team-nav-group"><div className="team-nav-label">空间</div>
-          <button className={`team-nav-item ${view === "assistants" ? "selected" : ""}`} id="nav-team-assistants" onClick={() => selectView("assistants")}><SlidersHorizontal size={15} /><span>空间助手</span></button>
-          {pageButton("agents")}
-          {onOpenHub && <button className="team-nav-item" onClick={() => { setNavOpen(false); onOpenHub(); }}><Plug size={15} /><span>MCP &amp; Skills</span></button>}
-          {pageButton("usage")}
-          {manage && pageButton("invites")}
-          <button className="team-nav-item" onClick={onSecurity}><Shield size={15} /><span>团队与安全</span></button>
-        </div>
       </div>
       <div className="team-nav-footer">
         <button className="team-workbench-link" id="open-work-sessions" onClick={onWorkbench}><TerminalSquare size={16} />工作会话<ChevronRight size={14} /></button>
         <div className="team-profile"><span className="team-avatar self">{Array.from(principal.display_name)[0]?.toUpperCase()}</span>
           <div><strong>{principal.display_name}</strong><small>{({ owner: "空间所有者", admin: "空间管理员", member: "空间成员", viewer: "只读观察者" })[principal.role]}</small></div>
-          <button className="icon-btn" onClick={onToggleTheme} aria-label="切换主题">{theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}</button>
-          <button className="icon-btn" onClick={onDisconnect} aria-label="断开空间连接"><LogOut size={14} /></button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => { setNavOpen(false); onOpenSettings("space"); }}
+            aria-label="打开设置"
+            title="统一设置 (Ctrl+,)"
+          >
+            <SlidersHorizontal size={15} />
+          </button>
         </div>
       </div>
     </aside>
@@ -319,7 +311,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         <div className="team-header-titles"><div className="team-breadcrumb">协作空间 <ChevronRight size={11} /> {view === "room" ? roomType : "空间"}</div>
           <h1><Icon size={21} strokeWidth={1.7} />{currentTitle}</h1></div>
         <div className="team-header-meta">{reconnecting && <span className="team-sync-warn" role="status">正在重新连接…</span>}
-          {view === "room" && room?.kind === "channel" && <button className="team-member-count" onClick={onSecurity} title="查看空间成员"><Users size={14} />{members.filter(m => !m.disabled_at).length}<span> 位成员</span></button>}
+          {view === "room" && room?.kind === "channel" && <button className="team-member-count" onClick={() => onOpenSettings("space")} title="查看空间成员"><Users size={14} />{members.filter(m => !m.disabled_at).length}<span> 位成员</span></button>}
           <button className="icon-btn" aria-label="刷新协作空间" onClick={() => { setError(""); refresh(); }}><RefreshCw size={14} /></button>
         </div>
       </header>
@@ -359,12 +351,6 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
           onSession={workSession} revision={version} /></div>}
         {view === "automation" && <div className="team-page-scroll"><TeamAutomations key={principal.token_id} client={client}
           principal={principal} sessions={sessions} harnesses={harnesses} workspaces={workspaces} onSession={workSession} /></div>}
-        {view === "assistants" && <div className="team-page-scroll"><TeamAssistants api={api} space={space} manage={manage} canWrite={canWrite}
-          harnesses={harnesses} workspaces={workspaces} refresh={refresh} openChat={id => void openRoom(() => api.mira(id))} /></div>}
-        {view === "agents" && <div className="team-page-scroll"><ExternalAgents key={principal.token_id} api={api} serverUrl={client.serverUrl}
-          harnesses={harnesses} assistants={space.assistants} manage={manage} onManageAssistants={() => selectView("assistants")} /></div>}
-        {view === "usage" && <div className="team-page-scroll"><UsagePlans api={api} principal={principal} revision={version} /></div>}
-        {view === "invites" && manage && <div className="team-page-scroll"><TeamInvitations api={api} serverUrl={client.serverUrl} role={principal.role} revision={version} /></div>}
       </>}
       {navOpen && <button type="button" className="team-mobile-close btn btn-sm" onClick={() => setNavOpen(false)}><ArrowLeft size={14} />返回</button>}
     </main>

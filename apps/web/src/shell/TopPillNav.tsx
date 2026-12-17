@@ -122,8 +122,8 @@ export function TopPillNav({
               attentionCount > 0 ? "has-attention" : ""
             }`}
             onClick={onAvatar}
-            aria-label={displayName ? `${displayName} 的账号与安全` : "账号与安全"}
-            title={displayName ? `${displayName} · 账号与安全` : "账号与安全"}
+            aria-label={displayName ? `${displayName} 的账号与设置` : "账号与设置"}
+            title={displayName ? `${displayName} · 账号与设置` : "账号与设置"}
           >
             {initials}
           </button>
@@ -172,7 +172,8 @@ export function TopPillNav({
           type="button"
           className={`mobile-nav-avatar ${attentionCount > 0 ? "has-attention" : ""}`}
           onClick={onAvatar}
-          aria-label={displayName ? `${displayName} 的账号与安全` : "账号与安全"}
+          aria-label={displayName ? `${displayName} 的账号与设置` : "账号与设置"}
+          title="打开设置与账号"
         >
           {initials}
         </button>

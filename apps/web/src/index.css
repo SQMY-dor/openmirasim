@@ -311,6 +311,16 @@ button {
   background: var(--bg-canvas-gradient);
 }
 
+/* Containing-Block Invariant: NEVER add backdrop-filter, filter, or transform here. */
+.workbench-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
 .sidebar {
   width: var(--sidebar-w);
   flex-shrink: 0;

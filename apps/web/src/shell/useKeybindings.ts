@@ -3,6 +3,7 @@ import type { NavPillar } from "./TopPillNav";
 
 export type KeybindingAction =
   | "commandPalette"
+  | "openSettings"
   | "pillarHome"
   | "pillarChat"
   | "pillarProjects"
@@ -15,6 +16,7 @@ export type KeybindingAction =
 export interface KeybindingHandlers {
   enabled?: boolean;
   onCommandPalette: () => void;
+  onOpenSettings?: () => void;
   onPillar: (pillar: NavPillar) => void;
   onToggleSplit: () => void;
   onToggleTerminal: () => void;
@@ -67,6 +69,7 @@ export function matchKeybinding(e: KeyEventLike): KeybindingAction | null {
   if (inXterm) return null;
 
   if (key === "k") return "commandPalette";
+  if (key === ",") return "openSettings";
   if (key === "1") return "pillarHome";
   if (key === "2") return "pillarChat";
   if (key === "3") return "pillarProjects";
@@ -94,6 +97,9 @@ export function useKeybindings(handlers: KeybindingHandlers): void {
       switch (action) {
         case "commandPalette":
           h.onCommandPalette();
+          break;
+        case "openSettings":
+          h.onOpenSettings?.();
           break;
         case "pillarHome":
           h.onPillar("home");

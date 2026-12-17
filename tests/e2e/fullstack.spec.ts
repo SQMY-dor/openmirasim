@@ -301,10 +301,13 @@ test("members join and follow Mira Bot's work in the same browser space", async 
     await page.locator("#connect-submit-btn").click();
     await page.getByRole("button", { name: "协作空间", exact: true }).click();
     await expect(page.locator("#team-workspace")).toBeVisible();
-    expect(await page.locator("#team-workspace").evaluate(node => node.clientWidth)).toBe(
+    expect(await page.locator(".workbench").evaluate(node => node.clientWidth)).toBe(
       await page.evaluate(() => window.innerWidth),
     );
-    await page.getByRole("button", { name: "成员邀请", exact: true }).click();
+    await page.locator("#open-settings-btn").click();
+    await expect(page.locator("#settings-modal")).toBeVisible();
+    await page.locator("#settings-nav-space").click();
+    await page.locator("#settings-space-tab-invites").click();
     await page.getByLabel("加入前需要管理员批准").check();
     await page.getByRole("button", { name: "生成邀请链接" }).click();
     const invite = page.getByLabel("新邀请链接");
@@ -327,7 +330,7 @@ test("members join and follow Mira Bot's work in the same browser space", async 
     if (await entry.isVisible()) await entry.click();
     await expect(lobby).toBeVisible();
 
-    await page.getByRole("button", { name: "空间助手", exact: true }).click();
+    await page.locator("#settings-nav-agents").click();
     for (const [name, description] of [["工程助手", "检查接口"], ["复核助手", "检查说明"]]) {
       await page.getByRole("button", { name: "新建助手", exact: true }).click();
       await page.locator("#assistant-name").fill(name);
@@ -336,6 +339,7 @@ test("members join and follow Mira Bot's work in the same browser space", async 
       await page.getByRole("button", { name: "保存助手" }).click();
       await expect(page.getByRole("button", { name: "编辑 " + name })).toBeVisible();
     }
+    await page.locator("#settings-close-btn").click();
     await page.getByRole("button", { name: "大厅", exact: true }).click();
     await lobby.click();
     await colleague.getByLabel("聊天内容", { exact: true }).fill("浏览器实时协作验收");
@@ -750,18 +754,18 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       });
       await expect(guiReply).toContainText("请打开项目配置页");
 
-      // 4. Open Team Console -> add a Viewer member -> issue `omt_...` device token -> check Audit Log
-      await page.locator("#open-team-console-btn").click();
-      await expect(page.locator("#team-console-modal")).toBeVisible();
+      // 4. Open Unified Settings -> Space (add Viewer member) -> Account (issue `omt_...` device token + check Audit Log)
+      await page.locator("#open-settings-btn").click();
+      await expect(page.locator("#settings-modal")).toBeVisible();
+      await page.locator("#settings-nav-space").click();
       await page.locator("#add-member-name").fill("Alice Viewer");
       await page.locator("#add-member-role").selectOption("viewer");
       await page.locator("#confirm-add-member-btn").click();
-      await expect(page.locator("#team-members-list")).toContainText(
-        "Alice Viewer",
-        { timeout: 10_000 }
-      );
+      const aliceRow = page.locator("#team-members-list .team-row").filter({ hasText: "Alice Viewer" });
+      await expect(aliceRow).toBeVisible({ timeout: 10_000 });
 
-      await page.locator("#tab-team-tokens").click();
+      await aliceRow.getByRole("button", { name: "Token", exact: true }).click();
+      await expect(page.locator("#settings-account-panel")).toBeVisible();
       await page.locator("#issue-token-label").fill("Alice Mobile PWA");
       await page.locator("#confirm-issue-token-btn").click();
       const secretEl = page.locator("#issued-token-secret");
@@ -769,7 +773,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       const viewerSecret = (await secretEl.innerText()).trim();
       expect(viewerSecret.startsWith("omt_")).toBe(true);
 
-      await page.locator("#tab-team-security").click();
+      await page.locator('button[aria-label="刷新审计日志"]').click();
       await expect(page.locator("#audit-log-list")).toContainText(
         "member.created",
         { timeout: 10_000 }
@@ -779,8 +783,9 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
         { timeout: 10_000 }
       );
 
-      // 5. Disconnect and log in as Alice Viewer with her `omt_...` device token -> read-only enforced
-      await page.locator('#team-console-modal button[aria-label="关闭团队控制台"]').click();
+      // 5. Disconnect via Account popover and log in as Alice Viewer with her `omt_...` device token -> read-only enforced
+      await page.locator("#settings-close-btn").click();
+      await page.locator("#rail-account-btn").click();
       await page.locator("#disconnect-btn").click();
       await page.locator("#server-url-input").fill(baseUrl);
       await page.locator("#access-token-input").fill(viewerSecret);
@@ -1053,9 +1058,11 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
         .locator('#automation-console-modal button[aria-label="关闭自动化编排面板"]')
         .click();
 
-      // 4. Open MCP & Skills Hub Console -> create Space default + Workspace override -> Probe
-      await page.locator("#open-hub-console-btn").click();
-      await expect(page.locator("#hub-console-modal")).toBeVisible();
+      // 4. Open Unified Settings -> Plugins (MCP & Skills Hub) -> create Space default + Workspace override -> Probe
+      await page.locator("#open-settings-btn").click();
+      await expect(page.locator("#settings-modal")).toBeVisible();
+      await page.locator("#settings-nav-plugins").click();
+      await expect(page.locator("#settings-plugins-panel")).toBeVisible();
 
       await page.locator("#mcp-name-input").fill("github");
       await page.locator("#mcp-scope-select").selectOption("space");
@@ -1129,7 +1136,8 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
 
       // 7. Browser reload preserves persisted Hub & Skills state from hub-registry.json
       await page.reload();
-      await page.locator("#open-hub-console-btn").click();
+      await page.locator("#open-settings-btn").click();
+      await page.locator("#settings-nav-plugins").click();
       await expect(page.locator("#mcp-servers-list")).toContainText(
         "WS:hub-demo",
         { timeout: 10_000 }
@@ -1203,14 +1211,17 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
         }, 201);
       }
 
-      // Owner signs in and opens Team -> 成员邀请
+      // Owner signs in and opens Unified Settings -> Space -> 成员邀请
       await ownerPage.goto(baseUrl);
       await ownerPage.locator("#server-url-input").fill(baseUrl);
       await ownerPage.locator("#access-token-input").fill(TOKEN);
       await ownerPage.locator("#connect-submit-btn").click();
       await ownerPage.getByRole("button", { name: "协作空间", exact: true }).click();
       await expect(ownerPage.locator("#team-workspace")).toBeVisible();
-      await ownerPage.getByRole("button", { name: "成员邀请", exact: true }).click();
+      await ownerPage.locator("#open-settings-btn").click();
+      await expect(ownerPage.locator("#settings-modal")).toBeVisible();
+      await ownerPage.locator("#settings-nav-space").click();
+      await ownerPage.locator("#settings-space-tab-invites").click();
       await ownerPage.getByLabel("加入前需要管理员批准").check();
       await ownerPage.getByRole("button", { name: "生成邀请链接" }).click();
       const inviteInput = ownerPage.getByLabel("新邀请链接");
@@ -1228,6 +1239,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       });
       await ownerPage.getByRole("button", { name: "批准", exact: true }).click();
       await expect(ownerPage.getByText("实时协作者", { exact: true })).not.toBeVisible();
+      await ownerPage.locator("#settings-close-btn").click();
 
       // Peer claims token and enters Team workspace
       await peerPage.locator("#join-submit").click();
@@ -1337,9 +1349,9 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       await page.locator("#server-url-input").fill(baseUrl);
       await page.locator("#access-token-input").fill(TOKEN);
       await page.locator("#connect-submit-btn").click();
-      await page.locator("#open-team-workspace").click();
-      await expect(page.locator("#team-workspace")).toBeVisible({ timeout: 10_000 });
-      await page.locator("#nav-team-usage").click();
+      await page.locator("#open-settings-btn").click();
+      await expect(page.locator("#settings-modal")).toBeVisible({ timeout: 10_000 });
+      await page.locator("#settings-nav-models").click();
 
       // Subscription pool panel should auto-open its import card when no pools exist yet.
       await expect(page.locator("#subscription-pools")).toBeVisible({ timeout: 10_000 });

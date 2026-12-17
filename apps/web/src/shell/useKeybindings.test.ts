@@ -18,6 +18,8 @@ describe("useKeybindings matcher", () => {
   it("matches all workspace shortcuts with Ctrl or Meta", () => {
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "k" }))).toBe("commandPalette");
     expect(matchKeybinding(keyEvent({ metaKey: true, key: "K" }))).toBe("commandPalette");
+    expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "," }))).toBe("openSettings");
+    expect(matchKeybinding(keyEvent({ metaKey: true, key: "," }))).toBe("openSettings");
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "1" }))).toBe("pillarHome");
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "2" }))).toBe("pillarChat");
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "3" }))).toBe("pillarProjects");
@@ -45,6 +47,7 @@ describe("useKeybindings matcher", () => {
     } as unknown as EventTarget;
 
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "k", target: fakeXtermTarget }))).toBeNull();
+    expect(matchKeybinding(keyEvent({ ctrlKey: true, key: ",", target: fakeXtermTarget }))).toBeNull();
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "b", target: fakeXtermTarget }))).toBeNull();
     expect(matchKeybinding(keyEvent({ ctrlKey: true, key: "j", target: fakeXtermTarget }))).toBeNull();
     expect(

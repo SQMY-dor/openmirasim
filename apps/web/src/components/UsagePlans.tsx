@@ -24,15 +24,53 @@ const statusLabels: Record<CreditCallState, string> = {
 };
 const message = (error: unknown) => error instanceof Error ? error.message : "服务器未能返回用量";
 
-export default function UsagePlans({ api, principal, revision = 0, onBack }: {
-  api: TeamClient; principal?: Principal; revision?: number; onBack?: () => void;
-}) {
-  const identity = JSON.stringify([principal?.space_id, principal?.member_id, principal?.role]);
-  // Reset the selected member and the model menu with the authenticated identity.
-  return <UsageContent key={identity} api={api} principal={principal} teamRevision={revision} onBack={onBack} />;
+export interface UsagePlansProps {
+  api: TeamClient;
+  principal?: Principal;
+  revision?: number;
+  onBack?: () => void;
+  hideSubscriptionPools?: boolean;
+  onOpenModelsSettings?: () => void;
 }
 
-function UsageContent({ api, principal, teamRevision = 0, onBack }: { api: TeamClient; principal?: Principal; teamRevision?: number; onBack?: () => void }) {
+export default function UsagePlans({
+  api,
+  principal,
+  revision = 0,
+  onBack,
+  hideSubscriptionPools = false,
+  onOpenModelsSettings,
+}: UsagePlansProps) {
+  const identity = JSON.stringify([principal?.space_id, principal?.member_id, principal?.role]);
+  // Reset the selected member and the model menu with the authenticated identity.
+  return (
+    <UsageContent
+      key={identity}
+      api={api}
+      principal={principal}
+      teamRevision={revision}
+      onBack={onBack}
+      hideSubscriptionPools={hideSubscriptionPools}
+      onOpenModelsSettings={onOpenModelsSettings}
+    />
+  );
+}
+
+function UsageContent({
+  api,
+  principal,
+  teamRevision = 0,
+  onBack,
+  hideSubscriptionPools = false,
+  onOpenModelsSettings,
+}: {
+  api: TeamClient;
+  principal?: Principal;
+  teamRevision?: number;
+  onBack?: () => void;
+  hideSubscriptionPools?: boolean;
+  onOpenModelsSettings?: () => void;
+}) {
   const [period, setPeriod] = useState<number | "custom">(7);
   const [range, setRange] = useState<UsageRange>(() => recentDays(7));
   const [draft, setDraft] = useState(range);
@@ -118,7 +156,25 @@ function UsageContent({ api, principal, teamRevision = 0, onBack }: { api: TeamC
       <button className="btn btn-primary">应用日期</button>
     </form>}
     {failure && <div className="error-banner" role="alert">{failure} <button className="btn btn-sm" onClick={refresh}>重试</button></div>}
-    <SubscriptionPoolsPanel api={api} principal={principal} revision={teamRevision + revision} onChanged={refresh} />
+    {hideSubscriptionPools ? (
+      onOpenModelsSettings && (
+        <div className="usage-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "10px 14px" }}>
+          <span className="usage-note" style={{ margin: 0 }}>
+            模型订阅池、账号导入与轮换策略已移至「模型」设置页统一管理。
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onOpenModelsSettings}
+          >
+            <Layers3 size={14} />
+            <span>前往模型设置</span>
+          </button>
+        </div>
+      )
+    ) : (
+      <SubscriptionPoolsPanel api={api} principal={principal} revision={teamRevision + revision} onChanged={refresh} />
+    )}
     {!data && busy && <p className="usage-note" role="status">正在读取共享额度账本…</p>}
     {data && <>
       {!data.metering_enabled && <p className="usage-notice">当前服务器未启用共享计量。页面可查看此前已记入账本的调用。</p>}
@@ -134,7 +190,12 @@ function UsageContent({ api, principal, teamRevision = 0, onBack }: { api: TeamC
       </section>
       <div className="usage-middle">
         <Trend key={path} report={data.report} />
-        <PlanList providers={data.providers} asOf={data.as_of} />
+        <PlanList
+          providers={data.providers}
+          asOf={data.as_of}
+          hideSubscriptionPools={hideSubscriptionPools}
+          onOpenModelsSettings={onOpenModelsSettings}
+        />
       </div>
       <Breakdown key={path} data={data} />
       <Accounts api={api} accounts={data.accounts} canViewMembers={data.can_view_members} current={current} refresh={refresh} />
@@ -176,7 +237,17 @@ function Trend({ report }: {report: UsageReport}) {
   </section>;
 }
 
-function PlanList({ providers, asOf }: { providers: ProviderPlanStatus[]; asOf: number }) {
+function PlanList({
+  providers,
+  asOf,
+  hideSubscriptionPools = false,
+  onOpenModelsSettings,
+}: {
+  providers: ProviderPlanStatus[];
+  asOf: number;
+  hideSubscriptionPools?: boolean;
+  onOpenModelsSettings?: () => void;
+}) {
   return <section className="usage-card usage-routing">
     <div className="usage-heading"><h2><Layers3 size={16} />供应商入口</h2><time dateTime={new Date(asOf).toISOString()}
       title={"本地更新时间 " + stamp.format(asOf)}>{new Date(asOf).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 更新</time></div>
@@ -185,9 +256,20 @@ function PlanList({ providers, asOf }: { providers: ProviderPlanStatus[]; asOf: 
       <div className="usage-provider-name"><strong>{provider.provider}</strong>
         <small>{provider.metered ? "共享计量" : "未纳入共享计量"}</small></div>
       <p className="usage-single">
-        <a href="#subscription-pools" style={{ color: "var(--accent-text)", textDecoration: "none" }}>
-          账号导入、轮换与冷却状态见上方「订阅池与账号导入」
-        </a>
+        {hideSubscriptionPools && onOpenModelsSettings ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            style={{ padding: "2px 6px", color: "var(--accent-text)" }}
+            onClick={onOpenModelsSettings}
+          >
+            在「模型」设置中管理账号导入、轮换与冷却状态 →
+          </button>
+        ) : (
+          <a href="#subscription-pools" style={{ color: "var(--accent-text)", textDecoration: "none" }}>
+            账号导入、轮换与冷却状态见上方「订阅池与账号导入」
+          </a>
+        )}
       </p>
     </div>)}
   </section>;
