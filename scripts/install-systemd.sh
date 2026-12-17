@@ -382,9 +382,9 @@ validate_socket_addr() {
   local name="$1"
   local value="$2"
   validate_no_control_chars "$name" "$value"
-  if [[ "$value" =~ ^\[([0-9a-fA-F:]+)\]:([1-9][0-9]{0,4})$ ]]; then
+  if [[ "$value" =~ ^\[([0-9a-fA-F:.]+(%[0-9]+)?)\]:([1-9][0-9]{0,4})$ ]]; then
     local host="${BASH_REMATCH[1]}"
-    local port="${BASH_REMATCH[2]}"
+    local port="${BASH_REMATCH[3]}"
     if [[ "$host" != *:* ]]; then
       die "Invalid $name '$value': bracketed host must be a valid IPv6 address."
     fi
@@ -599,6 +599,14 @@ detect_lan_ips() {
   fi
 }
 
+detect_lan_ipv6s() {
+  if command -v ip >/dev/null 2>&1; then
+    ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -v '^::1$' | head -n 5 || true
+  elif command -v hostname >/dev/null 2>&1 && hostname -I >/dev/null 2>&1; then
+    hostname -I | tr ' ' '\n' | grep -E '^[0-9a-fA-F:]+$' | grep ':' | grep -viE '^(::1|fe80:)' | head -n 5 || true
+  fi
+}
+
 local_connect_url() {
   local bind="$1"
   local host port
@@ -606,9 +614,40 @@ local_connect_url() {
   port="$(extract_bind_port "$bind")"
   case "$host" in
     0.0.0.0|"") printf 'http://127.0.0.1:%s' "$port" ;;
-    "::") printf 'http://[::1]:%s' "$port" ;;
+    "::"|0:0:0:0:0:0:0:0) printf 'http://[::1]:%s' "$port" ;;
     *:*) printf 'http://[%s]:%s' "$host" "$port" ;;
     *) printf 'http://%s:%s' "$host" "$port" ;;
+  esac
+}
+
+list_reachable_urls() {
+  local bind="$1"
+  local host port ip
+  host="$(extract_bind_host "$bind")"
+  port="$(extract_bind_port "$bind")"
+  case "$host" in
+    0.0.0.0)
+      for ip in $(detect_lan_ips); do
+        printf 'http://%s:%s\n' "$ip" "$port"
+      done
+      ;;
+    "::"|0:0:0:0:0:0:0:0)
+      for ip in $(detect_lan_ipv6s); do
+        printf 'http://[%s]:%s\n' "$ip" "$port"
+      done
+      local v6only="0"
+      if [ -r /proc/sys/net/ipv6/bindv6only ]; then
+        v6only="$(tr -d '[:space:]' < /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)"
+      fi
+      if [ "$v6only" = "0" ]; then
+        for ip in $(detect_lan_ips); do
+          printf 'http://%s:%s\n' "$ip" "$port"
+        done
+      fi
+      ;;
+    *)
+      printf '%s\n' "$(local_connect_url "$bind")"
+      ;;
   esac
 }
 
@@ -619,9 +658,9 @@ health_check_url() {
 probe_healthz() {
   local hc_url="$1"
   local timeout="${2:-2}"
-  # Pass Host: localhost so om-server's HostPolicy accepts /healthz even when
-  # OM_BIND is a specific LAN IP and OM_ALLOWED_HOSTS restricts hostnames.
-  curl -fsS --max-time "$timeout" -H "Host: localhost" "$hc_url" >/dev/null 2>&1
+  # Pass -g (--globoff) for bracketed IPv6 URLs and Host: localhost so om-server's
+  # HostPolicy accepts /healthz even when OM_BIND is a specific IP with OM_ALLOWED_HOSTS.
+  curl -g -fsS --max-time "$timeout" -H "Host: localhost" "$hc_url" >/dev/null 2>&1
 }
 
 do_status() {
@@ -654,7 +693,7 @@ do_status() {
   hc_url="$(health_check_url "$effective_bind")"
   printf '\n'
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[dry-run] curl -fsS -H 'Host: localhost' $hc_url"
+    info "[dry-run] curl -g -fsS -H 'Host: localhost' $hc_url"
   elif command -v curl >/dev/null 2>&1; then
     if probe_healthz "$hc_url" 3; then
       ok "Health check passed: $hc_url"
@@ -663,8 +702,7 @@ do_status() {
     fi
   fi
 
-  local port ip
-  port="$(extract_bind_port "$effective_bind")"
+  local url
   info "Config file : $CONFIG_DIR/server.env"
   info "Data dir    : $DATA_DIR"
   if [ -f "$DATA_DIR/bootstrap-owner.token" ]; then
@@ -673,8 +711,8 @@ do_status() {
   if is_loopback_bind "$effective_bind"; then
     info "Local URL   : $(local_connect_url "$effective_bind")"
   else
-    for ip in $(detect_lan_ips); do
-      info "LAN URL     : http://${ip}:${port}"
+    for url in $(list_reachable_urls "$effective_bind"); do
+      info "LAN URL     : $url"
     done
   fi
 }
@@ -1700,9 +1738,6 @@ print_summary() {
     cfg_bind="$(read_env_var "$CONFIG_DIR/server.env" "OM_BIND")"
     [ -n "$cfg_bind" ] && effective_bind="$cfg_bind"
   fi
-  local port
-  port="$(extract_bind_port "$effective_bind")"
-
   printf '\n%s============================================================%s\n' "$C_BOLD" "$C_RESET"
   printf '%sOpenMirasim systemd Installation Complete%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
   printf '%s============================================================%s\n' "$C_BOLD" "$C_RESET"
@@ -1714,9 +1749,9 @@ print_summary() {
   if is_loopback_bind "$effective_bind"; then
     printf '  Local Web/API  : %s\n' "$(local_connect_url "$effective_bind")"
   else
-    local ip
-    for ip in $(detect_lan_ips); do
-      printf '  LAN Web/API    : http://%s:%s\n' "$ip" "$port"
+    local url
+    for url in $(list_reachable_urls "$effective_bind"); do
+      printf '  LAN Web/API    : %s\n' "$url"
     done
   fi
 

@@ -48,7 +48,7 @@ use om_server::pty::{PtyConfig, PtyManager};
 use om_server::sandbox::{BwrapConfig, BwrapSandbox, CgroupMode};
 use om_server::scheduler::{Dispatcher, GoalRunner, Scheduler};
 use om_server::workspace::{WorkspaceConfig, WorkspaceManager};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -396,7 +396,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         };
         let pool_router =
             PoolRouter::load_with_kinds(db.clone(), cipher, pool_cfg, provider_kinds).await?;
-        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let loopback = key_proxy_loopback_addr().await;
         let credit = credit_rates.map(|rates| (db.clone(), rates));
         let (proxy, task) =
             KeyProxy::start_full(proxy_cfg, loopback, Some(pool_router), credit).await?;
@@ -549,12 +549,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(host = %key.host_id(), gateway = %gateway, "connection code: {code}");
         announced_connect_code = Some(code.clone());
         om_server::api::set_connect_code(code);
-        // The tunnel arrives on loopback, whatever address the server listens on.
-        let target = if local_addr.ip().is_unspecified() || local_addr.ip().is_loopback() {
-            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_addr.port())
-        } else {
-            local_addr
-        };
+        // The tunnel arrives on loopback matching the listener's address family when bound to an
+        // unspecified address, or directly to `local_addr` otherwise.
+        let target = tunnel_target_addr(local_addr);
         tokio::spawn(om_tunnel::serve_host(om_tunnel::HostConfig {
             gateway,
             secret,
@@ -600,4 +597,52 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("om-server shut down cleanly");
     Ok(())
+}
+
+/// Picks `127.0.0.1:0` for the loopback key proxy, falling back to `[::1]:0` on IPv6-only hosts
+/// where IPv4 loopback binding is unavailable.
+async fn key_proxy_loopback_addr() -> SocketAddr {
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    if TcpListener::bind(v4).await.is_ok() {
+        v4
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+    }
+}
+
+/// Resolves the local address that `om-tunnel` connects to for reaching this server's listener.
+/// Preserves the IPv4/IPv6 address family so `[::]` / `[::1]` listeners work even when
+/// `IPV6_V6ONLY` is enabled or IPv4 is disabled.
+fn tunnel_target_addr(local_addr: SocketAddr) -> SocketAddr {
+    if local_addr.ip().is_unspecified() {
+        let ip = if local_addr.is_ipv6() {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        SocketAddr::new(ip, local_addr.port())
+    } else {
+        local_addr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tunnel_target_addr;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn tunnel_target_matches_listener_address_family() {
+        let check = |bound: &str, expected: &str| {
+            let actual = tunnel_target_addr(bound.parse::<SocketAddr>().unwrap());
+            assert_eq!(actual, expected.parse::<SocketAddr>().unwrap(), "{bound}");
+        };
+        check("0.0.0.0:4939", "127.0.0.1:4939");
+        check("[::]:4939", "[::1]:4939");
+        check("127.0.0.1:4939", "127.0.0.1:4939");
+        check("127.0.0.2:4939", "127.0.0.2:4939");
+        check("[::1]:4939", "[::1]:4939");
+        check("192.168.1.10:4939", "192.168.1.10:4939");
+        check("[2001:db8::1]:4939", "[2001:db8::1]:4939");
+    }
 }

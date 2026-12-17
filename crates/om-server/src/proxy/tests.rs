@@ -216,6 +216,36 @@ fn unsafe_paths_are_rejected() {
 async fn refuses_non_loopback_bind() {
     let r = KeyProxy::start(ProxyConfig::default(), "0.0.0.0:0".parse().unwrap()).await;
     assert!(matches!(r, Err(CoreError::InvalidInput(_))));
+    let r6 = KeyProxy::start(ProxyConfig::default(), "[::]:0".parse().unwrap()).await;
+    assert!(matches!(r6, Err(CoreError::InvalidInput(_))));
+}
+
+#[tokio::test]
+async fn ipv6_loopback_bind_formats_bracketed_url() {
+    let Ok(probe) = TcpListener::bind("[::1]:0").await else {
+        return; // IPv6 loopback disabled in host kernel
+    };
+    drop(probe);
+    let config = ProxyConfig {
+        providers: vec![ProviderConfig::new(
+            "anthropic",
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            REAL_ANTHROPIC,
+        )],
+        ..ProxyConfig::default()
+    };
+    let (proxy, task) = KeyProxy::start(config, "[::1]:0".parse().unwrap())
+        .await
+        .unwrap();
+    let grant = proxy.grant(&SessionId::new()).unwrap();
+    assert!(
+        grant.env["ANTHROPIC_BASE_URL"].starts_with("http://[::1]:"),
+        "unexpected URL: {}",
+        grant.env["ANTHROPIC_BASE_URL"]
+    );
+    assert!(grant.env["ANTHROPIC_BASE_URL"].ends_with("/p/anthropic"));
+    task.abort();
 }
 
 #[tokio::test]

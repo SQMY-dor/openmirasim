@@ -172,6 +172,9 @@ describe("tauriBridge desktop shell commands", () => {
     expect(isPublicCleartextHttpUrl("http://127.0.0.1:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://localhost:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://[::1]:4939")).toBe(false);
+    expect(isPublicCleartextHttpUrl("http://[fc00::1]:4939")).toBe(false);
+    expect(isPublicCleartextHttpUrl("http://[fd12:3456::1]:4939")).toBe(false);
+    expect(isPublicCleartextHttpUrl("http://[fe80::1]:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://192.168.2.57:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://10.0.2.2:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://172.16.0.10:4939")).toBe(false);
@@ -181,12 +184,14 @@ describe("tauriBridge desktop shell commands", () => {
     expect(isPublicCleartextHttpUrl("http://nas.local:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("http://box.lan:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("https://space.example.com")).toBe(false);
+    expect(isPublicCleartextHttpUrl("https://[240e::1]:4939")).toBe(false);
     expect(isPublicCleartextHttpUrl("omc1.eyJ2IjoxfQ")).toBe(false);
     expect(isPublicCleartextHttpUrl("not a url")).toBe(false);
 
     expect(isPublicCleartextHttpUrl("http://space.example.com")).toBe(true);
     expect(isPublicCleartextHttpUrl("http://8.8.8.8:4939")).toBe(true);
     expect(isPublicCleartextHttpUrl("http://172.32.0.1:4939")).toBe(true);
+    expect(isPublicCleartextHttpUrl("http://[240e::1]:4939")).toBe(true);
   });
 
   it("substitutes LAN URL for loopback Desktop Server Mode in resolveShareableServerUrl", async () => {

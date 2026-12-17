@@ -54,7 +54,7 @@ impl HostPolicy {
                 loopback_only: bind.ip().is_loopback(),
                 hosts: extra_hosts
                     .iter()
-                    .map(|h| h.trim().to_ascii_lowercase())
+                    .map(|h| canonical_host(h))
                     .filter(|h| !h.is_empty())
                     .collect(),
                 origins,
@@ -63,10 +63,12 @@ impl HostPolicy {
     }
 
     fn host_ok(&self, host: &str) -> bool {
-        let name = host_name(host);
+        let name = canonical_host(host);
+        let parsed_ip = parse_host_ip(&name);
         // Loopback names are always answered: clients on this machine, and the gateway
         // tunnel, which reaches the server on its loopback listener.
-        if matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+        if name == "localhost"
+            || parsed_ip.is_some_and(|ip| ip.is_loopback())
             || self.inner.hosts.iter().any(|h| h == &name)
         {
             return true;
@@ -74,13 +76,7 @@ impl HostPolicy {
         // On non-loopback binds without explicit OM_ALLOWED_HOSTS, answer literal IP
         // addresses (e.g. LAN/Tailscale IPs) but reject arbitrary DNS hostnames so
         // DNS-rebinding pages (`evil.example`) cannot synthesize a same-origin `Host`.
-        !self.inner.loopback_only
-            && self.inner.hosts.is_empty()
-            && name
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok()
+        !self.inner.loopback_only && self.inner.hosts.is_empty() && parsed_ip.is_some()
     }
 
     fn origin_ok(&self, origin: &str, host: &str) -> bool {
@@ -161,6 +157,27 @@ fn host_name(host: &str) -> String {
             name.to_string()
         }
         _ => host,
+    }
+}
+
+/// Parses an IP address from a port-stripped host string (with or without IPv6 brackets).
+fn parse_host_ip(host_no_port: &str) -> Option<std::net::IpAddr> {
+    let unbracketed = host_no_port
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_no_port);
+    unbracketed.parse::<std::net::IpAddr>().ok()
+}
+
+/// Canonicalizes a host name (or `OM_ALLOWED_HOSTS` entry) by dropping any port,
+/// lowercasing, and normalizing literal IPv4/IPv6 addresses (so `2001:0db8::1` and
+/// `[2001:db8::1]:4939` compare equal).
+fn canonical_host(raw: &str) -> String {
+    let name = host_name(raw);
+    match parse_host_ip(&name) {
+        Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Some(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+        None => name,
     }
 }
 
@@ -278,5 +295,37 @@ mod tests {
         assert_eq!(host_name("[::1]:4939"), "[::1]");
         assert_eq!(host_name("::1"), "::1");
         assert_eq!(host_name("om.example.com"), "om.example.com");
+    }
+
+    #[test]
+    fn ipv6_hosts_and_allowlists_are_canonicalized() {
+        // Unspecified IPv6 bind accepts literal IPv6 hosts and same-origin IPv6 Origins.
+        let p = HostPolicy::for_bind("[::]:4939".parse().unwrap(), &[], None);
+        assert!(
+            p.check(&headers(
+                "[2001:db8::1]:4939",
+                Some("http://[2001:db8::1]:4939")
+            ))
+            .is_ok()
+        );
+        assert!(p.check(&headers("[0:0:0:0:0:0:0:1]:4939", None)).is_ok());
+        // Malformed unmatched bracket must not pass as a literal IP.
+        assert_eq!(
+            p.check(&headers("[2001:db8::1", None)).unwrap_err().0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        // OM_ALLOWED_HOSTS accepts both bare and bracketed IPv6, regardless of zero-compression.
+        let p = HostPolicy::for_bind(
+            "[::]:4939".parse().unwrap(),
+            &["2001:0db8:0:0::1".into(), "[fd00::2]".into()],
+            None,
+        );
+        assert!(p.check(&headers("[2001:db8::1]:4939", None)).is_ok());
+        assert!(p.check(&headers("[fd00::2]:4939", None)).is_ok());
+        assert_eq!(
+            p.check(&headers("[2001:db8::9]:4939", None)).unwrap_err().0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
     }
 }
